@@ -4,10 +4,8 @@ use crate::{
     is_aggregated, is_non_aggregated,
     status::{handle_error, Status, StatusSender},
     sv1::{
-        downstream::{downstream::Downstream, SubmitShareWithChannelId},
-        sv1_server::{
-            channel::Sv1ServerChannelState, is_mining_authorize, KEEPALIVE_JOB_ID_DELIMITER,
-        },
+        downstream::downstream::Downstream,
+        sv1_server::{channel::Sv1ServerChannelState, KEEPALIVE_JOB_ID_DELIMITER},
     },
     utils::AGGREGATED_CHANNEL_ID,
 };
@@ -43,7 +41,7 @@ use stratum_apps::{
             },
             sv2_to_sv1::{build_sv1_notify_from_sv2, build_sv1_set_difficulty_from_sv2_target},
         },
-        sv1_api::{server_to_client, utils::HexU32Be, IsServer},
+        sv1_api::{json_rpc, server_to_client, utils::HexU32Be, IsServer},
     },
     task_manager::TaskManager,
     utils::types::{ChannelId, DownstreamId, Hashrate, RequestId, SharesPerMinute},
@@ -117,11 +115,15 @@ impl Sv1Server {
         listener_addr: SocketAddr,
         channel_manager_receiver: Receiver<(Mining<'static>, Option<Vec<Tlv>>)>,
         channel_manager_sender: Sender<(Mining<'static>, Option<Vec<Tlv>>)>,
+        ehash_upstream_sender: Sender<stratum_apps::utils::types::Sv2Frame>,
         config: TranslatorConfig,
     ) -> Self {
         let shares_per_minute = config.downstream_difficulty_config.shares_per_minute;
-        let sv1_server_channel_state =
-            Sv1ServerChannelState::new(channel_manager_receiver, channel_manager_sender);
+        let sv1_server_channel_state = Sv1ServerChannelState::new(
+            channel_manager_receiver,
+            channel_manager_sender,
+            ehash_upstream_sender,
+        );
         Self {
             sv1_server_channel_state,
             config,
@@ -348,11 +350,9 @@ impl Sv1Server {
                 return Ok(());
             }
 
-            let is_authorize = is_mining_authorize(&downstream_message);
-
             let response = self
                 .clone()
-                .handle_message(Some(downstream_id), downstream_message);
+                .handle_message(Some(downstream_id), downstream_message.clone());
 
             match response {
                 Ok(Some(response_msg)) => {
@@ -374,11 +374,34 @@ impl Sv1Server {
                         })?;
 
                     // Check if this was an authorize message and handle sv1 handshake completion
-                    if is_authorize {
-                        info!("Down: Handling mining.authorize after handshake completion");
-                        if let Err(e) = downstream.handle_sv1_handshake_completion().await {
-                            error!("Down: Failed to handle handshake completion: {:?}", e);
-                            return Err(TproxyError::disconnect(e, downstream_id));
+                    if let json_rpc::Message::StandardRequest(request) = &downstream_message {
+                        if request.method == "mining.authorize" {
+                            info!("Down: Handling mining.authorize after handshake completion");
+                            if let Err(e) = downstream.handle_sv1_handshake_completion().await {
+                                error!("Down: Failed to handle handshake completion: {:?}", e);
+                                return Err(TproxyError::disconnect(e, downstream_id));
+                            }
+
+                            // Send RegisterChannelPubkey to upstream JDC if hpub is present
+                            let (channel_id, user_identity) = downstream
+                                .downstream_data
+                                .super_safe_lock(|d| (d.channel_id, d.user_identity.clone()));
+
+                            if let Some(channel_id) = channel_id {
+                                if let Some(pubkey) =
+                                    ehash_core::parse_hpub_from_username(&user_identity)
+                                {
+                                    if let Err(e) =
+                                        self.send_register_channel_pubkey(channel_id, pubkey).await
+                                    {
+                                        // Log but don't fail - miner can still mine, just no ehash tokens
+                                        warn!(
+                                            "Failed to send RegisterChannelPubkey for channel {}: {:?}",
+                                            channel_id, e
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -406,7 +429,7 @@ impl Sv1Server {
     /// Handles share submission messages from downstream.
     async fn handle_submit_shares(
         &self,
-        message: SubmitShareWithChannelId,
+        message: crate::sv1::downstream::SubmitShareWithChannelId,
     ) -> TproxyResult<(), error::Sv1Server> {
         // Increment vardiff counter for this downstream (only if vardiff is enabled)
         if self.config.downstream_difficulty_config.enable_vardiff {
@@ -456,24 +479,14 @@ impl Sv1Server {
 
         // Only add TLV fields with user identity in non-aggregated mode
         let tlv_fields = if is_non_aggregated() {
-            let Some(downstream) = self.downstreams.get(&message.downstream_id) else {
-                return Err(TproxyError::disconnect(
-                    TproxyErrorKind::DownstreamNotPresent(message.downstream_id),
-                    message.downstream_id,
-                ));
-            };
-            let user_identity = downstream
+            let user_identity_string = self
+                .downstreams
+                .get(&message.downstream_id)
+                .unwrap()
                 .downstream_data
                 .super_safe_lock(|d| d.user_identity.clone());
-            // Considering we are trucating user identity to 32 bytes,
-            // If an error happen we should disconnect the downstream.
-            UserIdentity::new(&user_identity)
-                .map_err(|e| {
-                    TproxyError::disconnect(
-                        TproxyErrorKind::General(e.into()),
-                        message.downstream_id,
-                    )
-                })?
+            UserIdentity::new(&user_identity_string)
+                .unwrap()
                 .to_tlv()
                 .ok()
                 .map(|tlv| vec![tlv])
@@ -521,6 +534,76 @@ impl Sv1Server {
         self.open_extended_mining_channel(request_id, downstream_id)
             .await?;
 
+        Ok(())
+    }
+
+    /// Sends a RegisterChannelPubkey ehash extension message to the upstream JDC.
+    ///
+    /// This associates the miner's hpub with their SV2 channel for ehash token issuance.
+    /// Called after mining.authorize when an hpub is successfully parsed from the username.
+    ///
+    /// # Arguments
+    /// * `channel_id` - The SV2 channel ID to associate with this pubkey
+    /// * `pubkey` - The miner's ehash public key (parsed from mining.authorize username)
+    pub async fn send_register_channel_pubkey(
+        &self,
+        channel_id: ChannelId,
+        pubkey: ehash_core::EhashPubkey,
+    ) -> TproxyResult<(), error::Sv1Server> {
+        use ehash_sv2::{EhashMessage, RegisterChannelPubkey};
+        use stratum_apps::stratum_core::{
+            buffer_sv2::Slice, framing_sv2::framing::Sv2Frame, parsers_sv2::IsSv2Message,
+        };
+
+        info!(
+            "SV1 Server: Sending RegisterChannelPubkey for channel_id={}, pubkey={}",
+            channel_id,
+            pubkey.to_bech32()
+        );
+
+        // Convert EhashPubkey to CompressedPubKey
+        let pubkey_bytes = pubkey.as_bytes().to_vec();
+        let compressed_pubkey: ehash_sv2::binary_sv2::CompressedPubKey = pubkey_bytes
+            .try_into()
+            .map_err(|_| TproxyError::shutdown(TproxyErrorKind::SV1Error))?;
+
+        // Create the RegisterChannelPubkey message
+        let register_msg = RegisterChannelPubkey::new(channel_id, compressed_pubkey);
+        let ehash_msg: EhashMessage<'static> = register_msg.into();
+
+        // Create Sv2 frame
+        let message_type = ehash_msg.message_type();
+        let extension_type = ehash_msg.extension_type();
+        let channel_bit = ehash_msg.channel_bit();
+
+        let frame: Sv2Frame<EhashMessage<'static>, Slice> =
+            Sv2Frame::from_message(ehash_msg, message_type, extension_type, channel_bit)
+                .ok_or_else(|| TproxyError::shutdown(TproxyErrorKind::SV1Error))?;
+
+        // Get frame size and serialize
+        let frame_size = frame.encoded_length();
+        let mut frame_bytes = vec![0u8; frame_size];
+        frame
+            .serialize(&mut frame_bytes)
+            .map_err(|_| TproxyError::shutdown(TproxyErrorKind::SV1Error))?;
+
+        // Convert to the upstream frame type and send
+        let upstream_frame =
+            stratum_apps::utils::types::Sv2Frame::from_bytes_unchecked(frame_bytes.into());
+
+        self.sv1_server_channel_state
+            .ehash_upstream_sender
+            .send(upstream_frame)
+            .await
+            .map_err(|e| {
+                error!("Failed to send RegisterChannelPubkey to upstream: {:?}", e);
+                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+            })?;
+
+        info!(
+            "RegisterChannelPubkey sent successfully for channel_id={}",
+            channel_id
+        );
         Ok(())
     }
 
@@ -582,62 +665,65 @@ impl Sv1Server {
                         .map_err(TproxyError::shutdown)?;
 
                     // Process all queued messages now that channel is established
-                    let queued_messages = downstream
-                        .downstream_data
-                        .safe_lock(|d| std::mem::take(&mut d.queued_sv1_handshake_messages))
-                        .ok();
-                    if let Some(queued_messages) = queued_messages {
-                        if !queued_messages.is_empty() {
-                            info!(
-                                "Processing {} queued Sv1 messages for downstream {}",
-                                queued_messages.len(),
-                                downstream_id
-                            );
+                    // Note: We use super_safe_lock here to avoid holding MutexGuard across await
+                    let queued_messages = downstream.downstream_data.super_safe_lock(|d| {
+                        let messages = d.queued_sv1_handshake_messages.clone();
+                        d.queued_sv1_handshake_messages.clear();
+                        messages
+                    });
 
-                            let downstream_sv1_sender = downstream
-                                .downstream_channel_state
-                                .downstream_sv1_sender
-                                .clone();
+                    if !queued_messages.is_empty() {
+                        info!(
+                            "Processing {} queued Sv1 messages for downstream {}",
+                            queued_messages.len(),
+                            downstream_id
+                        );
 
-                            for message in queued_messages {
-                                let is_authorize = is_mining_authorize(&message);
-                                let response =
-                                    self.clone().handle_message(Some(downstream_id), message);
-                                match response {
-                                    Ok(Some(response_msg)) => {
-                                        downstream_sv1_sender.send(response_msg.into()).await
-                                            .map_err(|e| {
-                                                error!(
-                                                    "Down: Failed to send message to downstream: {e:?}"
-                                                );
-                                                TproxyError::disconnect(
-                                                    TproxyErrorKind::ChannelErrorSender, downstream_id
-                                                )
-                                            })?;
+                        // Set flag to indicate we're processing queued responses
+                        downstream
+                            .processing_queued_sv1_handshake_responses
+                            .store(true, Ordering::SeqCst);
 
-                                        if is_authorize {
-                                            info!("Down: Handling mining.authorize after upstream channel is open");
-                                            if let Err(e) =
-                                                downstream.handle_sv1_handshake_completion().await
-                                            {
-                                                error!(
-                                                    "Down: Failed to handle handshake completion: {:?}",
-                                                    e
-                                                );
-                                                return Err(TproxyError::disconnect(
-                                                    e,
-                                                    downstream_id,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        // Message was handled but no response needed
-                                    }
-                                    Err(e) => {
-                                        error!("Down: Error handling downstream message: {:?}", e);
-                                        return Err(TproxyError::disconnect(e, downstream_id));
-                                    }
+                        for message in queued_messages {
+                            if let Ok(Some(response_msg)) =
+                                self.clone().handle_message(Some(downstream_id), message)
+                            {
+                                self.sv1_server_channel_state
+                                    .sv1_server_to_downstream_sender
+                                    .send((m.channel_id, Some(downstream_id), response_msg.into()))
+                                    .map_err(|_| {
+                                        TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                                    })?;
+                            }
+                        }
+
+                        // After processing queued messages, send RegisterChannelPubkey
+                        // if the handshake completed and we have an hpub
+                        let (handshake_complete, user_identity) =
+                            downstream.downstream_data.super_safe_lock(|d| {
+                                let complete = d
+                                    .sv1_handshake_complete
+                                    .load(std::sync::atomic::Ordering::SeqCst);
+                                (complete, d.user_identity.clone())
+                            });
+
+                        if handshake_complete {
+                            if let Some(pubkey) =
+                                ehash_core::parse_hpub_from_username(&user_identity)
+                            {
+                                info!(
+                                    "Sending RegisterChannelPubkey after channel open for channel_id={}, pubkey={}",
+                                    m.channel_id,
+                                    pubkey.to_bech32()
+                                );
+                                if let Err(e) = self
+                                    .send_register_channel_pubkey(m.channel_id, pubkey)
+                                    .await
+                                {
+                                    warn!(
+                                        "Failed to send RegisterChannelPubkey for channel {}: {:?}",
+                                        m.channel_id, e
+                                    );
                                 }
                             }
                         }
@@ -753,14 +839,7 @@ impl Sv1Server {
         };
 
         let miner_id = self.miner_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        // SRI patterns use `/`-delimited segments for payout mode parsing, so appending
-        // a suffix would break pool-side validation.
-        // See: https://github.com/stratum-mining/sv2-apps/issues/369
-        let user_identity = if self.config.user_identity.starts_with("sri/") {
-            self.config.user_identity.clone()
-        } else {
-            format!("{}.miner{}", self.config.user_identity, miner_id)
-        };
+        let user_identity = format!("{}.miner{}", self.config.user_identity, miner_id);
 
         downstream
             .downstream_data
@@ -1288,18 +1367,17 @@ mod tests {
             true,   // aggregate_channels
             vec![], // supported_extensions
             vec![], // required_extensions
-            None,   // monitoring_address
-            None,   // monitoring_cache_refresh_secs
         )
     }
 
     fn create_test_sv1_server() -> Sv1Server {
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let config = create_test_config();
         let addr = "127.0.0.1:3333".parse().unwrap();
 
-        Sv1Server::new(addr, cm_receiver, cm_sender, config)
+        Sv1Server::new(addr, cm_receiver, cm_sender, ehash_sender, config)
     }
 
     #[test]
@@ -1319,9 +1397,10 @@ mod tests {
 
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
 
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config);
+        let server = Sv1Server::new(addr, cm_receiver, cm_sender, ehash_sender, config);
 
         assert!(server.config.downstream_difficulty_config.enable_vardiff);
     }
@@ -1369,9 +1448,10 @@ mod tests {
 
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
 
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config);
+        let server = Sv1Server::new(addr, cm_receiver, cm_sender, ehash_sender, config);
         let target: Target = hash_rate_to_target(200.0, 5.0).unwrap();
 
         let set_target = SetTarget {
@@ -1390,9 +1470,10 @@ mod tests {
 
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
 
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config);
+        let server = Sv1Server::new(addr, cm_receiver, cm_sender, ehash_sender, config);
         let target: Target = hash_rate_to_target(200.0, 5.0).unwrap();
 
         let set_target = SetTarget {

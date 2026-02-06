@@ -12,6 +12,61 @@ use stratum_apps::{
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
 
+/// ehash-mint connection configuration.
+#[derive(Debug, Deserialize, Clone)]
+pub struct EhashMintConfig {
+    /// Whether ehash-mint integration is enabled
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address of the ehash-mint Sv2 listener
+    pub address: Option<String>,
+    /// Port of the ehash-mint Sv2 listener
+    pub port: Option<u16>,
+    /// Authority public key of the ehash-mint (for Noise authentication)
+    pub authority_pubkey: Option<Secp256k1PublicKey>,
+    /// Optional path to fallback log file when connection is down and buffer is full.
+    /// Defaults to /tmp/ehash-reports-fallback.log
+    pub fallback_log_path: Option<PathBuf>,
+    /// Timeout in seconds for receiving RegisterChannelPubkey after channel open.
+    /// If exceeded, the downstream is disconnected. Defaults to 5 seconds.
+    #[serde(default)]
+    pub pubkey_timeout_secs: Option<u64>,
+}
+
+impl Default for EhashMintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: None,
+            port: None,
+            authority_pubkey: None,
+            fallback_log_path: None,
+            pubkey_timeout_secs: Some(5),
+        }
+    }
+}
+
+impl EhashMintConfig {
+    /// Returns the socket address for the ehash-mint if configured.
+    pub fn socket_addr(&self) -> Option<SocketAddr> {
+        match (self.enabled, &self.address, self.port) {
+            (true, Some(addr), Some(port)) => {
+                let addr_str = format!("{}:{}", addr, port);
+                addr_str.parse().ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Check if ehash-mint integration is properly configured.
+    pub fn is_configured(&self) -> bool {
+        self.enabled
+            && self.address.is_some()
+            && self.port.is_some()
+            && self.authority_pubkey.is_some()
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct JobDeclaratorClientConfig {
     // The address on which the JDC will listen for incoming connections when acting as an
@@ -45,7 +100,7 @@ pub struct JobDeclaratorClientConfig {
     shares_per_minute: SharesPerMinute,
     /// share batch size
     share_batch_size: SharesBatchSize,
-    /// JDC mode: FullTemplate, CoinbaseOnly, or SoloMining
+    /// JDC mode: FullTemplate or CoinbaseOnly
     #[serde(deserialize_with = "deserialize_jdc_mode", default)]
     pub mode: ConfigJDCMode,
     /// Protocol extensions that the JDC supports (will accept if requested by downstream clients).
@@ -57,8 +112,15 @@ pub struct JobDeclaratorClientConfig {
     /// Optional monitoring server bind address
     #[serde(default)]
     monitoring_address: Option<SocketAddr>,
+    #[serde(default = "default_monitoring_cache_refresh_secs")]
+    monitoring_cache_refresh_secs: u64,
+    /// ehash-mint configuration for ecash integration
     #[serde(default)]
-    monitoring_cache_refresh_secs: Option<u64>,
+    ehash_mint: EhashMintConfig,
+}
+
+fn default_monitoring_cache_refresh_secs() -> u64 {
+    15
 }
 
 impl JobDeclaratorClientConfig {
@@ -68,17 +130,15 @@ impl JobDeclaratorClientConfig {
         protocol_config: ProtocolConfig,
         user_identity: String,
         shares_per_minute: SharesPerMinute,
-        shares_batch_size: SharesBatchSize,
+        share_batch_size: SharesBatchSize,
         pool_config: PoolConfig,
         cert_validity_sec: u64,
         template_provider_type: TemplateProviderType,
         upstreams: Vec<Upstream>,
         jdc_signature: String,
-        jdc_mode: Option<ConfigJDCMode>,
+        jdc_mode: Option<String>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
-        monitoring_address: Option<SocketAddr>,
-        monitoring_cache_refresh_secs: Option<u64>,
     ) -> Self {
         Self {
             listening_address,
@@ -94,12 +154,15 @@ impl JobDeclaratorClientConfig {
             log_file: None,
             user_identity,
             shares_per_minute,
-            share_batch_size: shares_batch_size,
-            mode: jdc_mode.unwrap_or_default(),
+            share_batch_size,
+            mode: jdc_mode
+                .map(|s| s.parse::<ConfigJDCMode>().unwrap_or_default())
+                .unwrap_or_default(),
             supported_extensions,
             required_extensions,
-            monitoring_address,
-            monitoring_cache_refresh_secs,
+            monitoring_address: None,
+            monitoring_cache_refresh_secs: 15,
+            ehash_mint: EhashMintConfig::default(),
         }
     }
 
@@ -109,8 +172,18 @@ impl JobDeclaratorClientConfig {
     }
 
     /// Returns the monitoring cache refresh interval in seconds.
-    pub fn monitoring_cache_refresh_secs(&self) -> Option<u64> {
+    pub fn monitoring_cache_refresh_secs(&self) -> u64 {
         self.monitoring_cache_refresh_secs
+    }
+
+    /// Returns the ehash-mint configuration.
+    pub fn ehash_mint(&self) -> &EhashMintConfig {
+        &self.ehash_mint
+    }
+
+    /// Returns the timeout in seconds for receiving RegisterChannelPubkey.
+    pub fn ehash_pubkey_timeout_secs(&self) -> Option<u64> {
+        self.ehash_mint.pubkey_timeout_secs
     }
 
     /// Returns the listening address of the Job Declarator Client.
@@ -198,13 +271,12 @@ impl JobDeclaratorClientConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+#[derive(Debug, Deserialize, Clone, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum ConfigJDCMode {
     #[default]
     FullTemplate,
     CoinbaseOnly,
-    SoloMining,
 }
 
 impl std::str::FromStr for ConfigJDCMode {
@@ -213,7 +285,6 @@ impl std::str::FromStr for ConfigJDCMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_uppercase().as_str() {
             "COINBASEONLY" => Ok(ConfigJDCMode::CoinbaseOnly),
-            "SOLOMINING" => Ok(ConfigJDCMode::SoloMining),
             _ => Ok(ConfigJDCMode::FullTemplate),
         }
     }

@@ -13,7 +13,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use jd_server_sv2::config::{JDSConfig, JDSPartialConfig};
 use stratum_apps::{
     config_helpers::{opt_path_from_toml, CoinbaseRewardScript},
     key_utils::{Secp256k1PublicKey, Secp256k1SecretKey},
@@ -21,8 +20,6 @@ use stratum_apps::{
     tp_type::TemplateProviderType,
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
-
-use crate::error::PoolErrorKind;
 
 /// Configuration for the Pool, including connection, authority, and coinbase settings.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -46,10 +43,37 @@ pub struct PoolConfig {
     required_extensions: Vec<u16>,
     #[serde(default)]
     monitoring_address: Option<SocketAddr>,
+    #[serde(default = "default_monitoring_cache_refresh_secs")]
+    monitoring_cache_refresh_secs: u64,
+    // Developer mode configuration (only available with `developer_mode` feature).
+    // This is intentionally not documented in example configs to discourage production use.
+    // Developers looking at this code will understand the implications.
+    //
+    // When `developer_mode` is enabled, share proof-of-work validation is skipped.
+    // This allows simulated miners (that don't produce real PoW) to submit shares
+    // for testing purposes. The Pool will accept any share with a valid job_id.
+    //
+    // WARNING: Never enable this in production - it completely disables share validation.
+    //
+    // Build with: cargo build --features developer_mode
+    // Config:
+    //   developer_mode = true
+    //   developer_mode_warning_interval_mins = 5
+    #[cfg(feature = "developer_mode")]
     #[serde(default)]
-    jds: Option<JDSPartialConfig>,
-    #[serde(default)]
-    monitoring_cache_refresh_secs: Option<u64>,
+    developer_mode: bool,
+    #[cfg(feature = "developer_mode")]
+    #[serde(default = "default_developer_mode_warning_interval_mins")]
+    developer_mode_warning_interval_mins: u64,
+}
+
+fn default_monitoring_cache_refresh_secs() -> u64 {
+    15
+}
+
+#[cfg(feature = "developer_mode")]
+fn default_developer_mode_warning_interval_mins() -> u64 {
+    5
 }
 
 impl PoolConfig {
@@ -69,9 +93,6 @@ impl PoolConfig {
         server_id: u16,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
-        monitoring_address: Option<SocketAddr>,
-        monitoring_cache_refresh_secs: Option<u64>,
-        jds: Option<JDSPartialConfig>,
     ) -> Self {
         Self {
             listen_address: pool_connection.listen_address,
@@ -87,9 +108,12 @@ impl PoolConfig {
             server_id,
             supported_extensions,
             required_extensions,
-            monitoring_address,
-            monitoring_cache_refresh_secs,
-            jds,
+            monitoring_address: None,
+            monitoring_cache_refresh_secs: 15,
+            #[cfg(feature = "developer_mode")]
+            developer_mode: false,
+            #[cfg(feature = "developer_mode")]
+            developer_mode_warning_interval_mins: default_developer_mode_warning_interval_mins(),
         }
     }
 
@@ -182,29 +206,32 @@ impl PoolConfig {
     }
 
     /// Returns the monitoring cache refresh interval in seconds.
-    pub fn monitoring_cache_refresh_secs(&self) -> Option<u64> {
+    pub fn monitoring_cache_refresh_secs(&self) -> u64 {
         self.monitoring_cache_refresh_secs
     }
 
-    /// Builds a complete [`JDSConfig`] from the partial `[jds]` TOML section
-    /// plus shared fields inherited from Pool config.
-    ///
-    /// Returns `Ok(None)` when the `[jds]` TOML section is absent.
-    #[allow(clippy::result_large_err)]
-    pub fn build_jds_config(&self) -> Result<Option<JDSConfig>, PoolErrorKind> {
-        let Some(jds_partial) = self.jds.clone() else {
-            return Ok(None);
-        };
+    /// Returns whether developer mode is enabled.
+    /// Always returns false when compiled without the `developer_mode` feature.
+    #[cfg(feature = "developer_mode")]
+    pub fn is_developer_mode(&self) -> bool {
+        self.developer_mode
+    }
 
-        let jds_config = JDSConfig::from_partial(
-            jds_partial,
-            self.authority_public_key,
-            self.authority_secret_key,
-            self.cert_validity_sec,
-            self.coinbase_reward_script.clone(),
-        );
+    #[cfg(not(feature = "developer_mode"))]
+    pub fn is_developer_mode(&self) -> bool {
+        false
+    }
 
-        Ok(Some(jds_config))
+    /// Returns the developer mode warning interval in minutes.
+    /// Returns 0 when compiled without the `developer_mode` feature.
+    #[cfg(feature = "developer_mode")]
+    pub fn developer_mode_warning_interval_mins(&self) -> u64 {
+        self.developer_mode_warning_interval_mins
+    }
+
+    #[cfg(not(feature = "developer_mode"))]
+    pub fn developer_mode_warning_interval_mins(&self) -> u64 {
+        0
     }
 }
 

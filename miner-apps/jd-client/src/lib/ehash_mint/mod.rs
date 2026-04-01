@@ -34,19 +34,20 @@ use async_channel::{bounded, Receiver, Sender};
 use ehash_core::EhashPubkey;
 use ehash_sv2::{
     binary_sv2::{CompressedPubKey, U256},
-    BlockFoundReport, ChainTipUpdate, EhashMessage, ShareReport,
+    BlockFoundReport, ChainTipUpdate, EhashMessage,
+    ShareReport,
 };
 use stratum_apps::{
     custom_mutex::Mutex,
     key_utils::Secp256k1PublicKey,
-    network_helpers::noise_stream::NoiseTcpWriteHalf,
+    network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
     stratum_core::{
-        buffer_sv2::Slice, codec_sv2::HandshakeRole, framing_sv2::framing::Sv2Frame,
-        noise_sv2::Initiator, parsers_sv2::IsSv2Message,
+        bitcoin::ScriptBuf, buffer_sv2::Slice, codec_sv2::HandshakeRole,
+        framing_sv2::framing::Sv2Frame, noise_sv2::Initiator, parsers_sv2::IsSv2Message,
     },
 };
 use tokio::net::TcpStream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info, warn};
 
 use crate::config::EhashMintConfig;
@@ -408,17 +409,24 @@ impl EhashMintClient {
 /// This task:
 /// 1. Receives messages (share reports, chain tip updates) from the async channel
 /// 2. Connects to ehash-mint over Noise-encrypted TCP
-/// 3. Sends ShareReport, BlockFoundReport, or ChainTipUpdate messages
+/// 3. Reads the `MintConnectionSetup` message on first connect
+/// 4. Sends ShareReport, BlockFoundReport, or ChainTipUpdate messages
+///
+/// Returns a [`oneshot::Receiver`] that resolves with the coinbase [`ScriptBuf`] received
+/// from the mint on the first successful connection. The caller should await this before
+/// constructing coinbase outputs.
 ///
 /// The task runs until the shutdown signal is received or the channel is closed.
 pub fn start_mint_task(
     config: EhashMintConfig,
     message_receiver: Receiver<MintMessage>,
     shutdown: broadcast::Receiver<()>,
-) {
+) -> oneshot::Receiver<ScriptBuf> {
+    let (script_tx, script_rx) = oneshot::channel();
     tokio::spawn(async move {
-        run_mint_task(config, message_receiver, shutdown).await;
+        run_mint_task(config, message_receiver, shutdown, Some(script_tx)).await;
     });
+    script_rx
 }
 
 /// Connection state for the mint task.
@@ -519,10 +527,14 @@ impl FallbackState {
 }
 
 /// Attempt to establish a Noise connection to the ehash-mint.
+///
+/// After the Noise handshake, the mint immediately sends a `MintConnectionSetup`
+/// message containing the scriptPubKey for solo-mining coinbase outputs.
+/// This function reads that message and returns the script along with the write half.
 async fn connect_to_mint(
     addr: std::net::SocketAddr,
     authority_pubkey: &Secp256k1PublicKey,
-) -> Result<NoiseTcpWriteHalf<EhashMessage<'static>>, String> {
+) -> Result<(NoiseTcpWriteHalf<EhashMessage<'static>>, ScriptBuf), String> {
     // Connect TCP with timeout
     let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
         .await
@@ -547,10 +559,63 @@ async fn connect_to_mint(
     .await
     .map_err(|e| format!("Noise handshake failed: {:?}", e))?;
 
-    // We only need the write half for fire-and-forget
-    let (_read_half, write_half) = noise_stream.into_split();
+    // Split: keep read half alive to receive MintConnectionSetup
+    let (mut read_half, write_half) = noise_stream.into_split();
 
-    Ok(write_half)
+    // Read the MintConnectionSetup message the mint sends right after handshake
+    let coinbase_script = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_mint_connection_setup(&mut read_half),
+    )
+    .await
+    .map_err(|_| "Timeout waiting for MintConnectionSetup".to_string())?
+    .map_err(|e| format!("Failed to read MintConnectionSetup: {}", e))?;
+
+    // Drop read half — all subsequent communication is write-only
+    drop(read_half);
+
+    Ok((write_half, coinbase_script))
+}
+
+/// Read and parse the `MintConnectionSetup` message from the mint.
+async fn read_mint_connection_setup(
+    read_half: &mut NoiseTcpReadHalf<EhashMessage<'static>>,
+) -> Result<ScriptBuf, String> {
+    use stratum_apps::stratum_core::codec_sv2::StandardEitherFrame;
+    use ehash_sv2::EhashParserError;
+
+    let frame: StandardEitherFrame<EhashMessage<'static>> = read_half
+        .read_frame()
+        .await
+        .map_err(|e| format!("read_frame error: {:?}", e))?;
+
+    // Convert to Sv2Frame to access header and payload
+    use stratum_apps::stratum_core::framing_sv2::framing::Sv2Frame;
+    let mut sv2_frame: Sv2Frame<EhashMessage<'static>, _> = frame
+        .try_into()
+        .map_err(|_| "Failed to convert to Sv2Frame".to_string())?;
+
+    let header = sv2_frame
+        .get_header()
+        .ok_or("Missing frame header")?;
+    let msg_type = header.msg_type();
+
+    let mut payload_bytes = sv2_frame.payload().to_vec();
+    let message: EhashMessage<'_> = (msg_type, payload_bytes.as_mut_slice())
+        .try_into()
+        .map_err(|e: EhashParserError| format!("Parse error: {:?}", e))?;
+
+    match message {
+        EhashMessage::MintConnectionSetup(setup) => {
+            let script_bytes = setup.coinbase_script_bytes().to_vec();
+            let script = ScriptBuf::from_bytes(script_bytes);
+            Ok(script)
+        }
+        other => Err(format!(
+            "Expected MintConnectionSetup (0x04) but got message type 0x{:02x}",
+            other.message_type()
+        )),
+    }
 }
 
 /// Convert ShareReportData to an EhashMessage and send it.
@@ -614,6 +679,7 @@ async fn run_mint_task(
     config: EhashMintConfig,
     message_receiver: Receiver<MintMessage>,
     mut shutdown: broadcast::Receiver<()>,
+    script_tx: Option<oneshot::Sender<ScriptBuf>>,
 ) {
     let addr = match config.socket_addr() {
         Some(addr) => addr,
@@ -646,6 +712,8 @@ async fn run_mint_task(
     let mut sent_count: u64 = 0;
     let mut retry_delay = Duration::from_millis(INITIAL_RETRY_DELAY_MS);
     let mut last_connect_attempt: Option<Instant> = None;
+    // Oneshot sender for communicating the coinbase script to start() on first connect.
+    let mut script_tx = script_tx;
 
     loop {
         // Check if we should attempt to connect
@@ -659,12 +727,26 @@ async fn run_mint_task(
             info!(address = ?addr, "Attempting to connect to ehash-mint");
 
             match connect_to_mint(addr, &authority_pubkey).await {
-                Ok(writer) => {
+                Ok((writer, coinbase_script)) => {
                     info!(address = ?addr, "Connected to ehash-mint");
                     ehash_log!("ehash.connection.established",
                         "address": addr.to_string(),
                         "buffered_count": buffer.len()
                     );
+
+                    // On first connect, send the coinbase script to start() so it can
+                    // build miner_coinbase_outputs from the mint-provided address.
+                    if let Some(tx) = script_tx.take() {
+                        let script_len = coinbase_script.len();
+                        if tx.send(coinbase_script).is_ok() {
+                            ehash_log!("ehash.setup.received",
+                                "address": addr.to_string(),
+                                "script_len": script_len
+                            );
+                            info!(script_len, "MintConnectionSetup script forwarded to JDC startup");
+                        }
+                    }
+
                     connection_state = ConnectionState::Connected(writer);
                     retry_delay = Duration::from_millis(INITIAL_RETRY_DELAY_MS);
 

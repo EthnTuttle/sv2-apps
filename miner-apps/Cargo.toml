@@ -18,6 +18,15 @@ opt-level = 1
 # Required by super_safe_lock
 opt-level = 1
 
+# Workspace dependencies required by stratum fork crates (e.g. sv1_api uses workspace = true)
+[workspace.dependencies]
+bitcoin_hashes = "0.3.2"
+byteorder = "1.2.7"
+serde = { version = "1.0.89", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.64", default-features = false, features = ["alloc"] }
+tracing = "0.1"
+quickcheck = ">= 1.0.3, < 1.1"
+
 # Patch stratum crates to use our local fork with ehash support (CompressedPubKey type)
 [patch."https://github.com/stratum-mining/stratum"]
 binary_sv2 = { path = "../../stratum/sv2/binary-sv2" }

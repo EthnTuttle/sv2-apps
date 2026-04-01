@@ -11,7 +11,10 @@ use async_channel::{unbounded, Receiver, Sender};
 use bitcoin_core_sv2::template_distribution_protocol::CancellationToken;
 use stratum_apps::{
     fallback_coordinator::FallbackCoordinator,
-    stratum_core::{bitcoin::consensus::Encodable, parsers_sv2::JobDeclaration},
+    stratum_core::{
+        bitcoin::{consensus::Encodable, Amount, TxOut},
+        parsers_sv2::JobDeclaration,
+    },
     task_manager::TaskManager,
     tp_type::TemplateProviderType,
     utils::types::{Sv2Frame, GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS},
@@ -77,13 +80,6 @@ impl JobDeclaratorClient {
             self.config.user_identity()
         );
 
-        let miner_coinbase_outputs = vec![self.config.get_txout()];
-        let mut encoded_outputs = vec![];
-
-        miner_coinbase_outputs
-            .consensus_encode(&mut encoded_outputs)
-            .expect("Invalid coinbase output in config");
-
         let mut fallback_coordinator = FallbackCoordinator::new();
         let task_manager = Arc::new(TaskManager::new());
 
@@ -107,8 +103,10 @@ impl JobDeclaratorClient {
 
         debug!("Channels initialized.");
 
-        // Initialize ehash-mint client if configured (before ChannelManager so we can pass the sender)
-        let ehash_report_sender = if let Some((ehash_client, ehash_receiver)) =
+        // Initialize ehash-mint client if configured (before ChannelManager so we can pass the sender).
+        // The mint task is started first so we can receive the coinbase script via MintConnectionSetup
+        // before building miner_coinbase_outputs.
+        let (ehash_report_sender, mint_coinbase_script) = if let Some((ehash_client, ehash_receiver)) =
             ehash_mint::EhashMintClient::new(self.config.ehash_mint())
         {
             info!("ehash-mint integration enabled");
@@ -127,16 +125,40 @@ impl JobDeclaratorClient {
                 let _ = shutdown_tx.send(());
             });
 
-            ehash_mint::start_mint_task(
+            let script_rx = ehash_mint::start_mint_task(
                 self.config.ehash_mint().clone(),
                 ehash_receiver,
                 shutdown_rx,
             );
 
-            sender
+            // Wait for the mint to provide the coinbase scriptPubKey (up to 60s).
+            // The mint's LDK wallet is the sole authority — no static config needed.
+            let coinbase_script = tokio::time::timeout(
+                Duration::from_secs(60),
+                script_rx,
+            )
+            .await
+            .expect("Timed out waiting for MintConnectionSetup coinbase script")
+            .expect("ehash-mint task exited before sending coinbase script");
+
+            (sender, Some(coinbase_script))
         } else {
-            ehash_mint::ShareReportSender::Inactive
+            (ehash_mint::ShareReportSender::Inactive, None)
         };
+
+        // Build coinbase outputs: use mint-provided script when available, else fall back to config.
+        let miner_coinbase_outputs = if let Some(script) = mint_coinbase_script {
+            vec![TxOut {
+                value: Amount::ZERO,
+                script_pubkey: script,
+            }]
+        } else {
+            vec![self.config.get_txout()]
+        };
+        let mut encoded_outputs = vec![];
+        miner_coinbase_outputs
+            .consensus_encode(&mut encoded_outputs)
+            .expect("Invalid coinbase output");
 
         let mut channel_manager = ChannelManager::new(
             self.config.clone(),

@@ -87,8 +87,11 @@ pub struct JobDeclaratorClientConfig {
     /// A list of upstream Job Declarator Servers (JDS) that this JDC can connect to.
     /// JDC can fallover between these upstreams.
     upstreams: Vec<Upstream>,
-    /// This is only used during solo-mining.
-    pub coinbase_reward_script: CoinbaseRewardScript,
+    /// This is only used during solo-mining when ehash-mint is NOT configured.
+    /// When ehash-mint is configured, the coinbase script is received from the mint
+    /// via `MintConnectionSetup` and this field is ignored.
+    #[serde(default)]
+    pub coinbase_reward_script: Option<CoinbaseRewardScript>,
     /// A signature string identifying this JDC instance.
     jdc_signature: String,
     /// The path to the log file where JDC will write logs.
@@ -174,7 +177,7 @@ impl JobDeclaratorClientConfig {
             cert_validity_sec,
             template_provider_type,
             upstreams,
-            coinbase_reward_script: protocol_config.coinbase_reward_script,
+            coinbase_reward_script: Some(protocol_config.coinbase_reward_script),
             jdc_signature,
             log_file: None,
             user_identity,
@@ -263,9 +266,15 @@ impl JobDeclaratorClientConfig {
     }
 
     pub fn get_txout(&self) -> TxOut {
+        let script_pubkey = self
+            .coinbase_reward_script
+            .as_ref()
+            .expect("coinbase_reward_script must be set when ehash-mint is not configured")
+            .script_pubkey()
+            .to_owned();
         TxOut {
             value: Amount::from_sat(0),
-            script_pubkey: self.coinbase_reward_script.script_pubkey().to_owned(),
+            script_pubkey,
         }
     }
 

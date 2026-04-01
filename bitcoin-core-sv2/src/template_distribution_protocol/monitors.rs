@@ -65,10 +65,9 @@ impl BitcoinCoreSv2TDP {
                     _ = self_clone.template_ipc_client_cancellation_token.cancelled() => {
                         tracing::debug!("Interrupting waitNext request");
                         if let Err(e) = self_clone.interrupt_wait_request().await {
-                            tracing::error!("Failed to interrupt waitNext request: {:?}", e);
-                            tracing::warn!("Terminating Sv2 Bitcoin Core IPC Connection");
-                            self_clone.global_cancellation_token.cancel();
-                            break;
+                            // interrupt is not implemented by all bitcoind versions; log and
+                            // break cleanly — dropping wait_next_request cancels the capnp call
+                            tracing::warn!("interrupt_wait_request not supported, breaking cleanly: {:?}", e);
                         }
                         tracing::warn!("Exiting mempool change monitoring loop");
                         break;

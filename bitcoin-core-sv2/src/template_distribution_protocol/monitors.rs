@@ -56,7 +56,9 @@ impl BitcoinCoreSv2TDP {
                 tokio::select! {
                     _ = self_clone.global_cancellation_token.cancelled() => {
                         tracing::debug!("Interrupting waitNext request");
-                        self_clone.interrupt_wait_request().await.expect("Failed to interrupt waitNext request");
+                        if let Err(e) = self_clone.interrupt_wait_request().await {
+                            tracing::error!("Failed to interrupt waitNext request: {:?}", e);
+                        }
                         tracing::warn!("Exiting mempool change monitoring loop");
                         break;
                     }

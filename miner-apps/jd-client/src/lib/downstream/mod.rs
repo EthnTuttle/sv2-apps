@@ -267,10 +267,18 @@ impl Downstream {
             }
         };
 
+        debug!(
+            self.downstream_id,
+            target_downstream_id = downstream_id,
+            msg_type = %message,
+            "handle_channel_manager_message: received message"
+        );
+
         if downstream_id != self.downstream_id {
             debug!(
-                ?downstream_id,
-                "Message ignored for non-matching downstream"
+                self.downstream_id,
+                target_downstream_id = downstream_id,
+                "Message ignored - downstream_id mismatch"
             );
             return Ok(());
         }
@@ -278,6 +286,7 @@ impl Downstream {
         let message = AnyMessage::Mining(message);
         let sv2_frame: Sv2Frame = message.try_into().map_err(JDCError::shutdown)?;
 
+        debug!(self.downstream_id, "Sending message to downstream TCP");
         self.downstream_channel
             .downstream_sender
             .send(sv2_frame)

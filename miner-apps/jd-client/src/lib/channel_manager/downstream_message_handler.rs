@@ -115,11 +115,18 @@ impl RouteMessageTo<'_> {
     ) -> Result<(), JDCErrorKind> {
         match self {
             RouteMessageTo::Downstream((downstream_id, message)) => {
-                _ = channel_manager_channel.downstream_sender.send((
+                let msg_type = format!("{}", message);
+                debug!(downstream_id, %msg_type, "forward: sending message to downstream");
+                let result = channel_manager_channel.downstream_sender.send((
                     downstream_id,
                     message.into_static(),
                     None,
                 ));
+                if let Err(e) = result {
+                    error!(downstream_id, ?e, "forward: broadcast send failed - no receivers?");
+                } else {
+                    debug!(downstream_id, "forward: message sent successfully");
+                }
             }
             RouteMessageTo::Upstream(message) => {
                 if get_jd_mode() != JdMode::SoloMining {
@@ -727,9 +734,11 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     })
             })?;
 
+        debug!(count = messages.len(), "handle_open_extended_mining_channel: forwarding messages");
         for messages in messages {
             let _ = messages.forward(&self.channel_manager_channel).await;
         }
+        debug!("handle_open_extended_mining_channel: done forwarding");
 
         Ok(())
     }

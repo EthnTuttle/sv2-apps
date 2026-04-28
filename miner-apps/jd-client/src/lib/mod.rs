@@ -226,19 +226,21 @@ impl JobDeclaratorClient {
             });
         }
 
-        let channel_manager_clone = channel_manager.clone();
+        let mut channel_manager_clone = channel_manager.clone();
         let mut bitcoin_core_sv2_join_handle: Option<JoinHandle<()>> = None;
 
         match self.config.template_provider_type().clone() {
             TemplateProviderType::Sv2Tp {
                 address,
                 public_key,
-            } => {
+} => {
+                let tp_receiver_for_tp = channel_manager_to_tp_receiver.clone();
+                let tp_sender_for_tp = tp_to_channel_manager_sender.clone();
                 let template_receiver = Sv2Tp::new(
                     address.clone(),
                     public_key,
-                    channel_manager_to_tp_receiver,
-                    tp_to_channel_manager_sender,
+                    tp_receiver_for_tp,
+                    tp_sender_for_tp,
                     self.cancellation_token.clone(),
                     fallback_coordinator.clone(),
                     task_manager.clone(),
@@ -495,6 +497,16 @@ impl JobDeclaratorClient {
                                 .await
                                 .unwrap();
 
+                                // Update channel_manager_clone to point to the new instance so
+                                // that start_downstream_server() and the new background task
+                                // spawned by start() below share the same channel_manager_data.
+                                // Without this, start_downstream_server() would use stale
+                                // pre-fallback data (last_future_template from the old instance)
+                                // while the background task's handle_downstreams_message() uses
+                                // fresh data (last_future_template = None), causing
+                                // FutureTemplateNotPresent when OpenExtendedMiningChannel arrives.
+                                channel_manager_clone = channel_manager.clone();
+
                                 channel_manager
                                     .clone()
                                     .start(
@@ -505,6 +517,45 @@ impl JobDeclaratorClient {
                                         miner_coinbase_outputs.clone(),
                                     )
                                     .await;
+
+                                info!("Restarting template provider after fallback...");
+                                match self.config.template_provider_type().clone() {
+                                    TemplateProviderType::Sv2Tp {
+                                        address,
+                                        public_key,
+                                    } => {
+                                        let template_receiver = Sv2Tp::new(
+                                            address.clone(),
+                                            public_key,
+                                            channel_manager_to_tp_receiver.clone(),
+                                            tp_to_channel_manager_sender.clone(),
+                                            self.cancellation_token.clone(),
+                                            fallback_coordinator.clone(),
+                                            task_manager.clone(),
+                                        )
+                                        .await
+                                        .unwrap();
+
+                                        template_receiver
+                                            .start(
+                                                address,
+                                                self.cancellation_token.clone(),
+                                                status_sender.clone(),
+                                                task_manager.clone(),
+                                            )
+                                            .await;
+
+                                        info!("Template provider restarted after fallback");
+                                    }
+                                    TemplateProviderType::BitcoinCoreIpc {
+                                        network,
+                                        data_dir,
+                                        fee_threshold,
+                                        min_interval,
+                                    } => {
+                                        info!("BitcoinCore IPC template provider - no restart needed in fallback");
+                                    }
+                                }
 
                                 info!("Attempting to initialize Jd and upstream...");
 

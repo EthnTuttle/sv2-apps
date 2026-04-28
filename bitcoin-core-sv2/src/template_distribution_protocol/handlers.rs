@@ -1,6 +1,6 @@
-use crate::template_distribution_protocol::BitcoinCoreSv2TDP;
+use crate::BitcoinCoreSv2;
 
-use crate::template_distribution_protocol::error::BitcoinCoreSv2TDPError;
+use crate::error::BitcoinCoreSv2Error;
 use stratum_core::{
     parsers_sv2::TemplateDistribution,
     template_distribution_sv2::{
@@ -10,17 +10,40 @@ use stratum_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-impl BitcoinCoreSv2TDP {
-    pub(crate) async fn handle_coinbase_output_constraints(
+impl BitcoinCoreSv2 {
+    pub async fn handle_coinbase_output_constraints(
         &mut self,
         coinbase_output_constraints: CoinbaseOutputConstraints,
-    ) -> Result<(), BitcoinCoreSv2TDPError> {
+    ) -> Result<(), BitcoinCoreSv2Error> {
         tracing::debug!("handle_coinbase_output_constraints() called");
 
-        // break the loop in monitor_ipc_templates() and spawn a new one at the end of this function
-        // that's because we no longer care about templates created under previous constraints
+        // Signal the old monitor_ipc_templates() loop to exit.
         tracing::debug!("Cancelling template_ipc_client_cancellation_token");
         self.template_ipc_client_cancellation_token.cancel();
+
+        // Wait for the old monitor task to fully finish BEFORE making new IPC calls.
+        //
+        // The original ordering (new_template_ipc_client first, then handle.await) allowed
+        // concurrent Cap'n Proto IPC calls: the old monitor might still be mid-processing a
+        // waitNext response (e.g. fetch_template_data after a block found) while
+        // new_template_ipc_client was also issuing createNewBlock. These overlapping calls on
+        // the same bitcoin-node IPC connection race and trigger an `mp::EventLoop` assertion
+        // failure in bitcoin-node's libmultiprocess, which disconnects the socket and causes
+        // BitcoinCoreSv2CancellationTokenActivated → full JDC shutdown.
+        //
+        // By awaiting the old monitor first, we guarantee no concurrent IPC calls exist before
+        // creating the new template client. The old monitor's interrupt_wait_request also reads
+        // current_template_ipc_client, which is still the OLD client at this point — correct
+        // behaviour (we want to interrupt the old one, not a not-yet-created new one).
+        tracing::debug!("Waiting for current monitor_ipc_templates() task to finish");
+        let handle = self.monitor_ipc_templates_handle.borrow_mut().take();
+        #[allow(clippy::collapsible_if)]
+        if let Some(handle) = handle {
+            if let Err(e) = handle.await {
+                tracing::error!("monitor_ipc_templates task panicked: {:?}", e);
+                return Err(BitcoinCoreSv2Error::FailedToWaitForMonitorIpcTemplatesTask);
+            }
+        }
 
         tracing::debug!("Creating new template IPC client with new constraints");
         let template_ipc_client = self
@@ -44,27 +67,16 @@ impl BitcoinCoreSv2TDP {
         self.template_ipc_client_cancellation_token = CancellationToken::new();
         tracing::debug!("Created new template_ipc_client_cancellation_token");
 
-        // Wait for the old monitor_ipc_templates task to finish before spawning a new one
-        tracing::debug!("Waiting for current monitor_ipc_templates() task to finish");
-        let handle = self.monitor_ipc_templates_handle.borrow_mut().take();
-        #[allow(clippy::collapsible_if)]
-        if let Some(handle) = handle {
-            if let Err(e) = handle.await {
-                tracing::error!("monitor_ipc_templates task panicked: {:?}", e);
-                return Err(BitcoinCoreSv2TDPError::FailedToWaitForMonitorIpcTemplatesTask);
-            }
-        }
-
         tracing::debug!("Spawning new monitor_ipc_templates() task");
         self.monitor_ipc_templates();
 
         Ok(())
     }
 
-    pub(crate) async fn handle_request_transaction_data(
+    pub async fn handle_request_transaction_data(
         &self,
         request_transaction_data: RequestTransactionData,
-    ) -> Result<(), BitcoinCoreSv2TDPError> {
+    ) -> Result<(), BitcoinCoreSv2Error> {
         tracing::debug!(
             "handle_request_transaction_data() called for template_id: {}",
             request_transaction_data.template_id
@@ -73,7 +85,7 @@ impl BitcoinCoreSv2TDP {
         let is_stale = {
             let stale_template_ids_guard = self.stale_template_ids.read().map_err(|e| {
                 tracing::error!("Failed to acquire read lock on stale_template_ids: {:?}", e);
-                BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage
+                BitcoinCoreSv2Error::FailedToSendRequestTransactionDataResponseMessage
             })?;
             stale_template_ids_guard.contains(&request_transaction_data.template_id)
         };
@@ -101,9 +113,7 @@ impl BitcoinCoreSv2TDP {
                     "Failed to send RequestTransactionDataError message: {:?}",
                     e
                 );
-                return Err(
-                    BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage,
-                );
+                return Err(BitcoinCoreSv2Error::FailedToSendRequestTransactionDataResponseMessage);
             }
 
             return Ok(());
@@ -112,7 +122,7 @@ impl BitcoinCoreSv2TDP {
         let template_data = {
             let template_data_guard = self.template_data.read().map_err(|e| {
                 tracing::error!("Failed to acquire read lock on template_data: {:?}", e);
-                BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage
+                BitcoinCoreSv2Error::FailedToSendRequestTransactionDataResponseMessage
             })?;
 
             // clone so we can drop the read lock and avoid holding it across the await
@@ -136,7 +146,7 @@ impl BitcoinCoreSv2TDP {
                         Ok(request_transaction_data_success) => request_transaction_data_success,
                         Err(e) => {
                             tracing::error!("Failed to fetch template tx data: {:?}", e);
-                            return Err(BitcoinCoreSv2TDPError::FailedToFetchTemplateTxData);
+                            return Err(BitcoinCoreSv2Error::FailedToFetchTemplateTxData);
                         }
                     };
                     TemplateDistribution::RequestTransactionDataSuccess(
@@ -161,16 +171,16 @@ impl BitcoinCoreSv2TDP {
 
         if let Err(e) = self.outgoing_messages.send(response_message.clone()).await {
             tracing::error!("Failed to send message: {:?}", e);
-            return Err(BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage);
+            return Err(BitcoinCoreSv2Error::FailedToSendRequestTransactionDataResponseMessage);
         }
 
         Ok(())
     }
 
-    pub(crate) async fn handle_submit_solution(
+    pub async fn handle_submit_solution(
         &self,
         submit_solution: SubmitSolution<'static>,
-    ) -> Result<(), BitcoinCoreSv2TDPError> {
+    ) -> Result<(), BitcoinCoreSv2Error> {
         tracing::debug!(
             "handle_submit_solution() called for template_id: {}",
             submit_solution.template_id
@@ -178,7 +188,7 @@ impl BitcoinCoreSv2TDP {
         let template_data = {
             let template_data_guard = self.template_data.read().map_err(|e| {
                 tracing::error!("Failed to acquire read lock on template_data: {:?}", e);
-                BitcoinCoreSv2TDPError::TemplateNotFound
+                BitcoinCoreSv2Error::TemplateNotFound
             })?;
 
             let Some(template_data) = template_data_guard.get(&submit_solution.template_id) else {
@@ -190,7 +200,7 @@ impl BitcoinCoreSv2TDP {
                     "Available template IDs: {:?}",
                     template_data_guard.keys().collect::<Vec<_>>()
                 );
-                return Err(BitcoinCoreSv2TDPError::TemplateNotFound);
+                return Err(BitcoinCoreSv2Error::TemplateNotFound);
             };
             template_data.clone()
         };
@@ -201,22 +211,13 @@ impl BitcoinCoreSv2TDP {
             .parent()
             .expect("unix_socket_path must have a parent");
 
-        let solutions_dir = solution_block_dir.join("solutions");
-
-        if !solutions_dir.exists() {
-            std::fs::create_dir_all(&solutions_dir).map_err(|e| {
-                tracing::error!("Failed to create solutions directory: {:?}", e);
-                BitcoinCoreSv2TDPError::FailedToCreateSolutionDir
-            })?;
-        }
-
         tracing::debug!("Submitting solution to Bitcoin Core");
         match template_data
             .submit_solution(
                 submit_solution,
                 self.thread_ipc_client.clone(),
                 self.thread_map.clone(),
-                &solutions_dir,
+                solution_block_dir,
             )
             .await
         {
@@ -226,7 +227,7 @@ impl BitcoinCoreSv2TDP {
             }
             Err(e) => {
                 tracing::error!("Failed to submit solution: {:?}", e);
-                Err(BitcoinCoreSv2TDPError::FailedToSubmitSolution)
+                Err(BitcoinCoreSv2Error::FailedToSubmitSolution)
             }
         }
     }

@@ -269,6 +269,13 @@ impl TranslatorSv2 {
                                 // Create a fresh FallbackCoordinator for the reconnection attempt
                                 fallback_coordinator = FallbackCoordinator::new();
 
+                                // Reset upstream flags so they are retried (tried_or_flagged is set
+                                // to true on initial success, which would cause reconnection to skip
+                                // them immediately as if they were malicious).
+                                for entry in upstream_addresses.iter_mut() {
+                                    entry.tried_or_flagged = false;
+                                }
+
                                 // Recreate channels and components (old ones were closed during fallback)
                                 let (channel_manager_to_upstream_sender, channel_manager_to_upstream_receiver) =
                                     unbounded();
@@ -439,7 +446,7 @@ impl TranslatorSv2 {
         sv1_server_instance: Arc<Sv1Server>,
         required_extensions: Vec<u16>,
     ) -> Result<(), TproxyErrorKind> {
-        const MAX_RETRIES: usize = 3;
+        const MAX_RETRIES: usize = 30;
         let upstream_len = upstreams.len();
         for (i, upstream_entry) in upstreams.iter_mut().enumerate() {
             // Skip upstreams already marked as malicious. We’ve previously failed or
@@ -460,7 +467,7 @@ impl TranslatorSv2 {
             );
             for attempt in 1..=MAX_RETRIES {
                 info!("Connection attempt {}/{}...", attempt, MAX_RETRIES);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
 
                 match try_initialize_upstream(
                     upstream_entry,

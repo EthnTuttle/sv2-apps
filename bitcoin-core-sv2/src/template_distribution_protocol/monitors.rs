@@ -63,12 +63,11 @@ impl BitcoinCoreSv2TDP {
                         break;
                     }
                     _ = self_clone.template_ipc_client_cancellation_token.cancelled() => {
-                        tracing::debug!("Interrupting waitNext request");
-                        if let Err(e) = self_clone.interrupt_wait_request().await {
-                            // interrupt is not implemented by all bitcoind versions; log and
-                            // break cleanly — dropping wait_next_request cancels the capnp call
-                            tracing::warn!("interrupt_wait_request not supported, breaking cleanly: {:?}", e);
-                        }
+                        // The select drop of wait_next_request.send().promise already sends a
+                        // Cap'n Proto cancel to bitcoin-node. Calling interrupt_wait_request()
+                        // here sends a second signal that races with the first and crashes
+                        // bitcoin-node's mp::EventLoop assertion ('m_loop' failed). Just break —
+                        // the promise drop is sufficient.
                         tracing::warn!("Exiting mempool change monitoring loop");
                         break;
                     }

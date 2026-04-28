@@ -9,7 +9,7 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use bitcoin_core_sv2::template_distribution_protocol::CancellationToken;
+use bitcoin_core_sv2::CancellationToken;
 use stratum_apps::{
     coinbase_output_constraints::coinbase_output_constraints_message,
     custom_mutex::Mutex,
@@ -569,11 +569,8 @@ impl ChannelManager {
             JDCError::shutdown(e)
         })?;
 
-        let task_manager_clone = task_manager.clone();
-        // Register the listener task in fallback coordination, so fallback waits
-        // for this accept loop to stop before attempting to re-bind the same port.
-        let fallback_handler = fallback_coordinator.register();
         let fallback_token = fallback_coordinator.token();
+        let task_manager_clone = task_manager.clone();
         task_manager.spawn(async move {
             loop {
                 select! {
@@ -582,7 +579,7 @@ impl ChannelManager {
                         break;
                     }
                     _ = fallback_token.cancelled() => {
-                        info!("Downstream Server: received fallback signal");
+                        info!("Downstream Server: fallback triggered, releasing port");
                         break;
                     }
                     res = server.accept() => {
@@ -671,7 +668,6 @@ impl ChannelManager {
                 }
             }
             info!("Downstream server: Unified loop break");
-            fallback_handler.done();
         });
         Ok(())
     }
@@ -1007,6 +1003,7 @@ impl ChannelManager {
                             .await?;
                         }
                         UpstreamState::SoloMining => {
+                            debug!(downstream_id, "handle_downstream_message: OpenExtendedMiningChannel in SoloMining mode");
                             self.send_open_channel_request_to_mining_handler(
                                 downstream_id,
                                 Mining::OpenExtendedMiningChannel(downstream_msg),

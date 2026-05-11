@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_channel::{bounded, Receiver, Sender};
 use ehash_core::EhashPubkey;
 use ehash_sv2::{
-    binary_sv2::{CompressedPubKey, U256},
+    binary_sv2::{PubKey, U256},
     BlockFoundReport, ChainTipUpdate, EhashMessage,
     ShareReport,
 };
@@ -624,7 +624,7 @@ async fn send_share_report(
     report: &ShareReportData,
 ) -> Result<(), String> {
     // Create the wire-format message
-    let pubkey: CompressedPubKey = report
+    let pubkey: PubKey = report
         .pubkey
         .to_vec()
         .try_into()

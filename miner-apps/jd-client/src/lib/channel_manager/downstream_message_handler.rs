@@ -38,7 +38,7 @@ use crate::{
     },
     ehash_mint::{PendingChannelShares, PendingShareData, ShareReportData},
     error::{self, JDCError, JDCErrorKind},
-    jd_mode::{get_jd_mode, JdMode},
+    jdc_state::{get_jd_state, JdcState},
     utils::{add_share_to_cache, create_close_channel_msg},
 };
 
@@ -105,7 +105,7 @@ impl RouteMessageTo<'_> {
     /// - [`RouteMessageTo::Downstream`] → Sends the mining message to the specified downstream
     ///   client.
     /// - [`RouteMessageTo::Upstream`] → Sends the mining message upstream, unless in
-    ///   [`JdMode::SoloMining`].
+    ///   [`JdcState::MiningProtocolOnly`] mode (pool only, no TP/JDS).
     /// - [`RouteMessageTo::JobDeclarator`] → Sends the job declaration message to the JDS.
     /// - [`RouteMessageTo::TemplateProvider`] → Sends the template distribution message to the
     ///   template provider.
@@ -129,7 +129,10 @@ impl RouteMessageTo<'_> {
                 }
             }
             RouteMessageTo::Upstream(message) => {
-                if get_jd_mode() != JdMode::SoloMining {
+                // In MiningProtocolOnly mode, always forward to pool (required connection).
+                // In TemplateProvider and JobDeclaration modes, forward to upstream.
+                // The upstream connection state is managed separately.
+                if get_jd_state() != JdcState::MiningProtocolOnly {
                     let message_static = message.into_static();
                     let sv2_frame: Sv2Frame = AnyMessage::Mining(message_static).try_into()?;
                     _ = channel_manager_channel
@@ -1334,8 +1337,9 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                         };
                         is_downstream_share_valid = true;
                         ehash_share_hash = Some(share_hash.to_byte_array());
-                        // Only report block found if we're solo mining (we get the coinbase)
-                        ehash_block_found = get_jd_mode() == JdMode::SoloMining;
+                        // Only report block found if we're NOT in MiningProtocolOnly mode
+                        // (in MP mode, pool handles block submission)
+                        ehash_block_found = get_jd_state() != JdcState::MiningProtocolOnly;
                         messages.push((
                             downstream.downstream_id,
                             Mining::SubmitSharesSuccess(success),

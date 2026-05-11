@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use crate::{
     config::ConfigJDCMode,
     error::{self, JDCError, JDCErrorKind},
-    jd_mode::{set_jd_mode, JdMode},
+    jdc_state::{set_jdc_state, JdcState},
     job_declarator::JobDeclarator,
 };
 
@@ -32,15 +32,9 @@ impl HandleCommonMessagesFromServerAsync for JobDeclarator {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
-        // Setting up JDMode from config, upon
-        // successful handshake.
-        let jd_mode = match self.mode {
-            ConfigJDCMode::CoinbaseOnly => JdMode::CoinbaseOnly,
-            ConfigJDCMode::FullTemplate => JdMode::FullTemplate,
-            ConfigJDCMode::SoloMining => JdMode::SoloMining,
-        };
-
-        set_jd_mode(jd_mode);
+        // Setting up JDC state from config, upon successful handshake.
+        // JobDeclaration state means JDS is connected and active.
+        set_jdc_state(JdcState::JobDeclaration);
 
         Ok(())
     }

@@ -17,6 +17,7 @@ use crate::{
     ehash_mint::ChainTipUpdateData,
     error::{self, JDCError, JDCErrorKind},
     jd_mode::{get_jd_mode, JdMode},
+    jdc_state::{get_jd_state, JdcState},
 };
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -451,9 +452,9 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
         let (messages, token_consumed) = self.channel_manager_data.super_safe_lock(|channel_manager_data| {
             channel_manager_data.last_new_prev_hash = Some(msg.clone().into_static());
             
-            // Send chain tip update to ehash-mint in solo mining mode
+            // Send chain tip update to ehash-mint in MiningProtocolOnly (solo mining) mode
             // This enables confirmation counting and orphan detection
-            if get_jd_mode() == JdMode::SoloMining {
+            if get_jd_state() == JdcState::MiningProtocolOnly {
                 let prev_hash_bytes: [u8; 32] = msg.prev_hash.inner_as_ref()
                     .try_into()
                     .expect("prev_hash should be 32 bytes");

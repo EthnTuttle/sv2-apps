@@ -9,7 +9,7 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use bitcoin_core_sv2::CancellationToken;
+use bitcoin_core_sv2::template_distribution_protocol::CancellationToken;
 use stratum_apps::{
     coinbase_output_constraints::coinbase_output_constraints_message,
     custom_mutex::Mutex,
@@ -293,7 +293,7 @@ pub struct ChannelManager {
     /// 1. NoChannel: No active upstream connection.
     /// 2. Pending: A channel request has been sent, awaiting response.
     /// 3. Connected: An upstream channel is successfully established.
-    /// 4. SoloMining: No upstream is available; the JDC operates in solo mining mode. case.
+    /// 4. Disconnected: No upstream is available; the JDC operates in solo mining mode (TemplateProvider state).
     pub upstream_state: AtomicUpstreamState,
     /// Whether developer mode is enabled (skips share PoW validation).
     developer_mode: bool,
@@ -404,7 +404,7 @@ impl ChannelManager {
             shares_per_minute: config.shares_per_minute(),
             miner_tag_string: config.jdc_signature().to_string(),
             user_identity: config.user_identity().to_string(),
-            upstream_state: AtomicUpstreamState::new(UpstreamState::SoloMining),
+            upstream_state: AtomicUpstreamState::new(UpstreamState::Disconnected),
             developer_mode,
             developer_mode_last_warning: Arc::new(AtomicU64::new(0)),
             developer_mode_warning_interval_mins,
@@ -721,7 +721,7 @@ impl ChannelManager {
                     }
                     _ = fallback_token.cancelled() => {
                         info!("Channel Manager: fallback triggered, resetting state");
-                        self.upstream_state.set(UpstreamState::SoloMining);
+                        self.upstream_state.set(UpstreamState::Disconnected);
                         self.channel_manager_data.super_safe_lock(|data| data.reset(serialized_coinbase_outputs.clone()));
 
                         break;
@@ -935,7 +935,7 @@ impl ChannelManager {
     //   - Additional downstream OpenChannel requests are stored in `pending_downstream_requests`
     //     until the upstream connection is established.
     //
-    // - Connected / SoloMining:
+    // - Connected / Disconnected:
     //   - Downstream OpenChannel requests are immediately forwarded to the mining handler.
     //
     // # Notes
@@ -1002,8 +1002,7 @@ impl ChannelManager {
                             )
                             .await?;
                         }
-                        UpstreamState::SoloMining => {
-                            debug!(downstream_id, "handle_downstream_message: OpenExtendedMiningChannel in SoloMining mode");
+UpstreamState::Disconnected => {
                             self.send_open_channel_request_to_mining_handler(
                                 downstream_id,
                                 Mining::OpenExtendedMiningChannel(downstream_msg),
@@ -1064,7 +1063,7 @@ impl ChannelManager {
                             )
                             .await?;
                         }
-                        UpstreamState::SoloMining => {
+                        UpstreamState::Disconnected => {
                             self.send_open_channel_request_to_mining_handler(
                                 downstream_id,
                                 Mining::OpenStandardMiningChannel(downstream_msg),

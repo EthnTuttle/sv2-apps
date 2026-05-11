@@ -149,8 +149,8 @@ pub enum UpstreamState {
     Pending = 1,
     /// Channel is active and connected.
     Connected = 2,
-    /// Running in solo mining mode.
-    SoloMining = 3,
+    /// No upstream available; operating in solo mining mode (TemplateProvider state).
+    Disconnected = 3,
 }
 
 /// Atomic wrapper for managing upstream connection state safely across threads.
@@ -173,7 +173,7 @@ impl AtomicUpstreamState {
             0 => UpstreamState::NoChannel,
             1 => UpstreamState::Pending,
             2 => UpstreamState::Connected,
-            3 => UpstreamState::SoloMining,
+            3 => UpstreamState::Disconnected,
             _ => unreachable!("invalid upstream state"),
         }
     }
@@ -196,7 +196,7 @@ impl AtomicUpstreamState {
                 0 => UpstreamState::NoChannel,
                 1 => UpstreamState::Pending,
                 2 => UpstreamState::Connected,
-                3 => UpstreamState::SoloMining,
+                3 => UpstreamState::Disconnected,
                 _ => unreachable!("invalid upstream state"),
             })
     }

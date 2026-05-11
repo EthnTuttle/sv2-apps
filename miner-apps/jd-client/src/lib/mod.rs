@@ -26,7 +26,7 @@ use crate::{
     channel_manager::ChannelManager,
     config::{ConfigJDCMode, JobDeclaratorClientConfig},
     error::JDCErrorKind,
-    jd_mode::{set_jd_mode, JdMode},
+    jdc_state::{get_jd_state, set_jdc_state, JdcState},
     job_declarator::JobDeclarator,
     status::{State, Status},
     template_receiver::{
@@ -43,7 +43,8 @@ mod downstream;
 pub mod ehash_mint;
 pub mod error;
 mod io_task;
-pub mod jd_mode;
+mod jd_mode;
+mod jdc_state;
 mod job_declarator;
 #[cfg(feature = "monitoring")]
 pub mod monitoring;
@@ -337,8 +338,8 @@ impl JobDeclaratorClient {
                     "Solo mining mode configured but upstreams are present - they will be ignored"
                 );
             }
-            info!("Starting in solo mining mode");
-            set_jd_mode(jd_mode::JdMode::SoloMining);
+            info!("Starting in solo mining mode (TemplateProvider state)");
+            set_jdc_state(JdcState::TemplateProvider);
         } else if upstream_addresses.is_empty() {
             error!(
                 "No upstreams configured for {:?} mode - at least one upstream is required",
@@ -390,7 +391,7 @@ impl JobDeclaratorClient {
                 }
                 Err(e) => {
                     tracing::error!("Failed to initialize upstream: {:?}", e);
-                    set_jd_mode(jd_mode::JdMode::SoloMining);
+                    set_jdc_state(JdcState::TemplateProvider);
                 }
             };
         }
@@ -459,7 +460,7 @@ impl JobDeclaratorClient {
                                     debug!("Draining buffered status message: {:?}", old_status.state);
                                 }
 
-                                set_jd_mode(JdMode::SoloMining);
+                                set_jdc_state(JdcState::TemplateProvider);
                                 info!("Existing Upstream or JD instance taken out. Preparing fallback.");
 
                                 // Create a fresh FallbackCoordinator for the reconnection attempt
@@ -600,8 +601,8 @@ impl JobDeclaratorClient {
                                     }
                                     Err(e) => {
                                         tracing::error!("Failed to initialize upstream: {:?}", e);
-                                        channel_manager_clone.upstream_state.set(UpstreamState::SoloMining);
-                                        set_jd_mode(jd_mode::JdMode::SoloMining);
+                                        channel_manager_clone.upstream_state.set(UpstreamState::Disconnected);
+                                        set_jdc_state(JdcState::TemplateProvider);
                                         info!("Fallback to solo mining mode");
                                     }
                                 };

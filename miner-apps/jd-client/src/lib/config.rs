@@ -12,6 +12,8 @@ use stratum_apps::{
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
 
+use crate::jdc_state::JdcState;
+
 /// ehash-mint connection configuration.
 #[derive(Debug, Deserialize, Clone)]
 pub struct EhashMintConfig {
@@ -106,6 +108,9 @@ pub struct JobDeclaratorClientConfig {
     /// JDC mode: FullTemplate or CoinbaseOnly
     #[serde(deserialize_with = "deserialize_jdc_mode", default)]
     pub mode: ConfigJDCMode,
+    /// JDC state: MINING_PROTOCOL_ONLY, TEMPLATE_PROVIDER, or JOB_DECLARATION
+    #[serde(deserialize_with = "deserialize_jdc_state", default)]
+    pub jdc_state: JdcState,
     /// Protocol extensions that the JDC supports (will accept if requested by downstream clients).
     #[serde(default)]
     supported_extensions: Vec<u16>,
@@ -165,6 +170,7 @@ impl JobDeclaratorClientConfig {
         upstreams: Vec<Upstream>,
         jdc_signature: String,
         jdc_mode: Option<String>,
+        jdc_state: Option<String>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> Self {
@@ -185,6 +191,16 @@ impl JobDeclaratorClientConfig {
             share_batch_size,
             mode: jdc_mode
                 .map(|s| s.parse::<ConfigJDCMode>().unwrap_or_default())
+                .unwrap_or_default(),
+            jdc_state: jdc_state
+                .map(|s| {
+                    let config_state = s.parse::<ConfigJDCState>().unwrap_or_default();
+                    match config_state {
+                        ConfigJDCState::JobDeclaration => JdcState::JobDeclaration,
+                        ConfigJDCState::TemplateProvider => JdcState::TemplateProvider,
+                        ConfigJDCState::MiningProtocolOnly => JdcState::MiningProtocolOnly,
+                    }
+                })
                 .unwrap_or_default(),
             supported_extensions,
             required_extensions,
@@ -331,6 +347,26 @@ impl JobDeclaratorClientConfig {
     pub fn developer_mode_warning_interval_mins(&self) -> u64 {
         0
     }
+
+    /// Returns the JDC state.
+    pub fn jdc_state(&self) -> JdcState {
+        self.jdc_state
+    }
+
+    /// Returns true if running in MiningProtocolOnly mode (pool only, no TP or JDS).
+    pub fn is_mining_protocol_only(&self) -> bool {
+        self.jdc_state == JdcState::MiningProtocolOnly
+    }
+
+    /// Returns true if running in TemplateProvider mode (TP + optional Pool).
+    pub fn is_template_provider(&self) -> bool {
+        self.jdc_state == JdcState::TemplateProvider
+    }
+
+    /// Returns true if running in JobDeclaration mode (full JDC with TP + JDS + Pool).
+    pub fn is_job_declaration(&self) -> bool {
+        self.jdc_state == JdcState::JobDeclaration
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -339,6 +375,7 @@ pub enum ConfigJDCMode {
     #[default]
     FullTemplate,
     CoinbaseOnly,
+    SoloMining,
 }
 
 impl std::str::FromStr for ConfigJDCMode {
@@ -352,12 +389,46 @@ impl std::str::FromStr for ConfigJDCMode {
     }
 }
 
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ConfigJDCState {
+    #[default]
+    JobDeclaration,
+    TemplateProvider,
+    MiningProtocolOnly,
+}
+
+impl std::str::FromStr for ConfigJDCState {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_uppercase().as_str() {
+            "TEMPLATE_PROVIDER" => Ok(ConfigJDCState::TemplateProvider),
+            "MINING_PROTOCOL_ONLY" => Ok(ConfigJDCState::MiningProtocolOnly),
+            _ => Ok(ConfigJDCState::JobDeclaration),
+        }
+    }
+}
+
 fn deserialize_jdc_mode<'de, D>(deserializer: D) -> Result<ConfigJDCMode, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let s: String = String::deserialize(deserializer)?;
     Ok(ConfigJDCMode::from_str(&s).unwrap_or_default())
+}
+
+fn deserialize_jdc_state<'de, D>(deserializer: D) -> Result<JdcState, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s: String = String::deserialize(deserializer)?;
+    let config_state = ConfigJDCState::from_str(&s).unwrap_or_default();
+    Ok(match config_state {
+        ConfigJDCState::JobDeclaration => JdcState::JobDeclaration,
+        ConfigJDCState::TemplateProvider => JdcState::TemplateProvider,
+        ConfigJDCState::MiningProtocolOnly => JdcState::MiningProtocolOnly,
+    })
 }
 
 /// Represents pool specific encryption keys.

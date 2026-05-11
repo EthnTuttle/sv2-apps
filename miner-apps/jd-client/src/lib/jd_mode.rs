@@ -5,11 +5,21 @@
 //!
 //! Modes are stored in a global [`AtomicU8`] to allow safe concurrent access
 //! across threads.
+//!
+//! **DEPRECATED**: This module is deprecated in favor of `jdc_state::JdcState`.
+//! The new state machine provides three states: MiningProtocolOnly,
+//! TemplateProvider, and JobDeclaration.
+//! This module is kept for backward compatibility with template handling logic
+//! (FullTemplate vs CoinbaseOnly behavior).
+
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Operating modes for the Job Declarator.
+///
+/// **DEPRECATED**: Use `jdc_state::JdcState` instead.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[deprecated(since = "0.1.0", note = "Use jdc_state::JdcState instead")]
 pub enum JdMode {
     /// Runs in Coinbase only mode.
     CoinbaseOnly = 0,

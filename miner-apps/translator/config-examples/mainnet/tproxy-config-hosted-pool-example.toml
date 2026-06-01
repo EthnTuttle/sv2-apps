@@ -58,6 +58,21 @@ port = 3333
 authority_pubkey = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
 user_identity = "your_primary_username_here"
 
+# Optional iroh transport per-peer fields. Only honored when the translator
+# is built with the `iroh-transport` feature AND the top-level `[iroh]`
+# block below is present. When the feature is off, these fields are ignored.
+#
+# iroh_node_id    — base32-lowercase NodeId of the upstream (peer must publish
+#                   it via discovery, or it must be supplied via
+#                   `[iroh.connection_overrides]` below).
+# iroh_relay_url  — optional relay URL hint for this peer; empty string ⇒ none.
+# prefer_transport — "tcp" (default) or "iroh". An upstream is one transport
+#                    — configure two `[[upstreams]]` entries to reach the
+#                    same physical pool over both.
+# iroh_node_id    = "k51qzi5uqu5dl..."
+# iroh_relay_url  = ""
+# prefer_transport = "iroh"
+
 # Braiins Pool Backup Pool
 [[upstreams]]
 address = "107.170.42.64"

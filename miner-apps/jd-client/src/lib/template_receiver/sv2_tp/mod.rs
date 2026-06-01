@@ -405,3 +405,39 @@ impl Sv2Tp {
         Ok(())
     }
 }
+
+/// Build the [`Sv2Target`] for the JDC→TP dial. With `iroh-transport`
+/// disabled, always a `Sv2Target::Tcp`. With it enabled, returns
+/// `Sv2Target::Iroh` when `prefer_transport = "iroh"` (and a NodeId is set);
+/// otherwise `Sv2Target::Tcp`.
+#[cfg(feature = "iroh-transport")]
+fn build_tp_target(
+    addr: std::net::SocketAddr,
+    public_key: Option<Secp256k1PublicKey>,
+    iroh_cfg: Option<&TemplateProviderIrohConfig>,
+) -> Sv2Target {
+    match iroh_cfg {
+        Some(cfg) => crate::transport::build_tp_target(
+            addr,
+            public_key,
+            cfg.iroh_node_id.as_deref(),
+            cfg.iroh_relay_url.as_deref(),
+            cfg.prefer_transport,
+        ),
+        None => Sv2Target::Tcp {
+            addr,
+            authority_pubkey: public_key,
+        },
+    }
+}
+
+#[cfg(not(feature = "iroh-transport"))]
+fn build_tp_target(
+    addr: std::net::SocketAddr,
+    public_key: Option<Secp256k1PublicKey>,
+) -> Sv2Target {
+    Sv2Target::Tcp {
+        addr,
+        authority_pubkey: public_key,
+    }
+}

@@ -120,10 +120,14 @@ impl JobDeclarator {
 
     /// Creates a new JobDeclarator instance by connecting and performing a Noise handshake.
     ///
-    /// - Resolves hostname to IP address via DNS (if not already an IP)
-    /// - Establishes TCP connection.
-    /// - Performs SV2 Noise handshake.
-    /// - Spawns background IO tasks for reading/writing frames.
+    /// - Resolves hostname to IP address via DNS (if not already an IP).
+    /// - Dials JDS via the transport-agnostic [`JdcConnectors`]; the
+    ///   per-upstream `prefer_transport` (TCP or iroh — no fallback) picks
+    ///   the connector. An upstream is one transport.
+    /// - Spawns bridge IO tasks to wire the resulting [`ConnPair`] into the
+    ///   existing `Sv2Frame` channels consumed by the rest of the JDC
+    ///   pipeline.
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         upstream_entry: &UpstreamEntry,
         channel_manager_sender: Sender<JobDeclaration<'static>>,
@@ -385,5 +389,31 @@ impl JobDeclarator {
         }
 
         Ok(())
+    }
+}
+
+/// Build the [`Sv2Target`] for the JDC→JDS dial. With `iroh-transport`
+/// disabled, always a `Sv2Target::Tcp`. With it enabled, returns
+/// `Sv2Target::Iroh` when the upstream's `prefer_transport = "iroh"` (and a
+/// NodeId is set); otherwise `Sv2Target::Tcp`.
+#[cfg(feature = "iroh-transport")]
+fn build_jds_target(addr: SocketAddr, upstream_entry: &UpstreamEntry) -> Sv2Target {
+    crate::transport::build_jds_target(
+        addr,
+        upstream_entry.authority_pubkey,
+        upstream_entry.iroh_jds_node_id.as_deref(),
+        upstream_entry.iroh_relay_url.as_deref(),
+        upstream_entry.prefer_transport,
+    )
+}
+
+#[cfg(not(feature = "iroh-transport"))]
+fn build_jds_target(
+    addr: SocketAddr,
+    upstream_entry: &UpstreamEntry,
+) -> stratum_apps::network_helpers::transport::Sv2Target {
+    stratum_apps::network_helpers::transport::Sv2Target::Tcp {
+        addr,
+        authority_pubkey: Some(upstream_entry.authority_pubkey),
     }
 }

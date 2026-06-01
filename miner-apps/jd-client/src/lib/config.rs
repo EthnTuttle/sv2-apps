@@ -447,6 +447,33 @@ pub struct Upstream {
     pub jds_port: Option<u16>,
     #[serde(default)]
     pub user_identity: Option<String>,
+
+    /// Optional iroh `NodeId` (base32 lowercase) of the upstream pool's iroh
+    /// listener (`sv2/pool/0`). Required when `prefer_transport = "iroh"`;
+    /// ignored otherwise.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub iroh_pool_node_id: Option<String>,
+
+    /// Optional iroh `NodeId` (base32 lowercase) of the upstream JDS's iroh
+    /// listener (`sv2/jds/0`). Required when `prefer_transport = "iroh"`;
+    /// ignored otherwise.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub iroh_jds_node_id: Option<String>,
+
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub iroh_relay_url: Option<String>,
+
+    /// Per-upstream transport selection. An upstream is one transport — set
+    /// `iroh` to dial via iroh (requires `iroh_pool_node_id` /
+    /// `iroh_jds_node_id`), otherwise leave unset for TCP. To reach the same
+    /// physical peer over both transports configure two `[[upstreams]]`
+    /// entries.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub prefer_transport: PreferTransport,
 }
 
 impl Upstream {
@@ -468,6 +495,43 @@ impl Upstream {
             user_identity: Some(user_identity),
         }
     }
+}
+
+/// Per-peer transport selection. An upstream is one transport — TCP or iroh,
+/// no fallback. Operators who want both for the same physical peer configure
+/// two `[[upstreams]]` entries.
+#[cfg(feature = "iroh-transport")]
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferTransport {
+    /// TCP only. The default.
+    #[default]
+    Tcp,
+    /// Iroh only.
+    Iroh,
+}
+
+/// Optional iroh transport configuration for the JDC→TP outbound dial.
+///
+/// Lives at the JDC config top level (alongside `template_provider_type`)
+/// rather than inside the [`stratum_apps::tp_type::TemplateProviderType`]
+/// enum so this branch's diff against `stratum-apps` stays minimal — adding
+/// fields to `TemplateProviderType` would touch a shared upstream type.
+#[cfg(feature = "iroh-transport")]
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct TemplateProviderIrohConfig {
+    /// iroh `NodeId` (base32 lowercase) of the TP's iroh listener
+    /// (`sv2/tp/0`). Required when `prefer_transport = "iroh"`.
+    #[serde(default)]
+    pub iroh_node_id: Option<String>,
+    /// Relay URL hint for the TP dial. Falls back to the per-upstream
+    /// `iroh_relay_url` of the active upstream when unset, then to global
+    /// discovery.
+    #[serde(default)]
+    pub iroh_relay_url: Option<String>,
+    /// Per-TP transport preference.
+    #[serde(default)]
+    pub prefer_transport: PreferTransport,
 }
 
 #[cfg(test)]

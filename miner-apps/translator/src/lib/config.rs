@@ -91,6 +91,23 @@ pub struct Upstream {
     /// This will be appended with a counter for each mining channel (e.g., username.miner1,
     /// username.miner2).
     pub user_identity: String,
+    /// Optional iroh NodeId of the upstream. Required when
+    /// `prefer_transport = "iroh"`; ignored otherwise.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub iroh_node_id: Option<String>,
+    /// Optional iroh relay URL hint for this peer. Empty string is treated
+    /// the same as `None`.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub iroh_relay_url: Option<String>,
+    /// Per-peer transport selection. An upstream is one transport — set
+    /// `iroh` to dial via iroh (requires `iroh_node_id`), otherwise leave
+    /// unset for TCP. Operators who want both for the same physical peer
+    /// configure two `[[upstreams]]` entries.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub prefer_transport: PreferTransport,
 }
 
 impl Upstream {

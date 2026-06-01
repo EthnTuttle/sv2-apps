@@ -40,3 +40,24 @@ monitoring_cache_refresh_secs = 15
 [template_provider_type.Sv2Tp]
 # address accepts "ip:port" or "hostname:port" (e.g. "tp.example.com:8442")
 address = "127.0.0.1:8442"
+
+# --------------------------------------------------------------------------
+# Optional iroh-transport extension for the upstream Sv2 Template Provider.
+# Requires the pool to be built with `--features iroh-transport`. When this
+# section is omitted (or `iroh_node_id` is unset), the pool dials the TP
+# over plain TCP — identical to the legacy behavior.
+#
+# Place this block AT THE TOP LEVEL of the file (i.e. NOT under
+# [template_provider_type.Sv2Tp]). It is a sibling of the Sv2Tp block.
+# --------------------------------------------------------------------------
+# [iroh_tp]
+# # Base32-lowercase NodeId of the TP. When set, the pool may dial over iroh.
+# iroh_node_id    = "k51qzi5uqu5dl..."
+# # Optional explicit relay URL. Empty string / unset means rely on
+# # discovery (or direct dial if no relay is needed).
+# iroh_relay_url  = ""
+# # Per-peer transport selection. An upstream is one transport — to dial the
+# # same physical TP over both, configure two TPs in your deployment.
+# #   "tcp"   — TCP only (default)
+# #   "iroh"  — iroh only (requires iroh_node_id)
+# prefer_transport = "iroh"

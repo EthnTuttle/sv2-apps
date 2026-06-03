@@ -11,7 +11,7 @@ use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
-        bitcoin::{TxOut, consensus::Encodable},
+        bitcoin::{Amount, TxOut, consensus::Encodable},
         mining_sv2::OpenExtendedMiningChannel,
         parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
     },
@@ -75,6 +75,9 @@ pub(super) struct JdcRuntime<State> {
     bitcoin_core_sv2: Option<BitcoinCoreSv2Handle>,
     jd_client: JobDeclaratorClient,
     upstream_addresses: Vec<UpstreamEntry>,
+    /// Share-report handle for the ehash mint; persists across fallbacks so every
+    /// re-created [`ChannelManager`] reports to the same mint task.
+    ehash_report_sender: ehash_mint::ShareReportSender,
     state: State,
 }
 
@@ -260,6 +263,7 @@ impl<State> JdcRuntime<State> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: Failed,
         }
     }
@@ -312,8 +316,57 @@ impl<State> JdcRuntime<State> {
 }
 
 impl JdcRuntime<Init> {
-    pub(super) fn new(jd_client: JobDeclaratorClient) -> Result<Self, JDCErrorKind> {
-        let miner_coinbase_outputs = vec![jd_client.config.get_txout()];
+    pub(super) async fn new(jd_client: JobDeclaratorClient) -> Result<Self, JDCErrorKind> {
+        let task_manager = Arc::new(TaskManager::new());
+
+        // When ehash-mint is configured, the coinbase script comes from the mint via
+        // MintConnectionSetup, so the mint task must start before coinbase outputs are built.
+        let (ehash_report_sender, mint_coinbase_script) = if let Some((ehash_client, ehash_receiver)) =
+            ehash_mint::EhashMintClient::new(jd_client.config.ehash_mint())
+        {
+            info!("ehash-mint integration enabled");
+            let sender = ehash_client.report_sender();
+
+            let cancellation_token_ehash = jd_client.cancellation_token.clone();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+            task_manager.spawn(async move {
+                cancellation_token_ehash.cancelled().await;
+                let _ = shutdown_tx.send(());
+            });
+
+            let script_rx = ehash_mint::start_mint_task(
+                jd_client.config.ehash_mint().clone(),
+                ehash_receiver,
+                shutdown_rx,
+            );
+
+            let coinbase_script =
+                match tokio::time::timeout(Duration::from_secs(60), script_rx).await {
+                    Ok(Ok(script)) => script,
+                    Ok(Err(e)) => {
+                        error!(error = ?e, "ehash-mint task exited before sending coinbase script");
+                        return Err(JDCErrorKind::CouldNotInitiateSystem);
+                    }
+                    Err(_) => {
+                        error!("Timed out waiting for MintConnectionSetup coinbase script (60s)");
+                        return Err(JDCErrorKind::CouldNotInitiateSystem);
+                    }
+                };
+
+            (sender, Some(coinbase_script))
+        } else {
+            (ehash_mint::ShareReportSender::Inactive, None)
+        };
+
+        // Build coinbase outputs: use mint-provided script when available, else config.
+        let miner_coinbase_outputs = if let Some(script) = mint_coinbase_script {
+            vec![TxOut {
+                value: Amount::ZERO,
+                script_pubkey: script,
+            }]
+        } else {
+            vec![jd_client.config.get_txout()]
+        };
         let mut encoded_outputs = vec![];
         let mode = JDMode::new(jd_client.config.mode);
         let upstream_addresses = jd_client
@@ -343,10 +396,11 @@ impl JdcRuntime<Init> {
             encoded_outputs,
             mode,
             fallback_coordinator: FallbackCoordinator::new(),
-            task_manager: Arc::new(TaskManager::new()),
+            task_manager,
             bitcoin_core_sv2: None,
             jd_client,
             upstream_addresses,
+            ehash_report_sender,
             state: Init,
         })
     }
@@ -388,6 +442,7 @@ impl JdcRuntime<Init> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: IoReady {
                 io: Io {
                     channel_manager_to_upstream_sender,
@@ -512,6 +567,7 @@ impl JdcRuntime<IoReady> {
             bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: TemplateProviderReady { io: self.state.io },
         })
     }
@@ -573,7 +629,7 @@ impl JdcRuntime<TemplateProviderReady> {
             self.jd_client.config.supported_extensions().to_vec(),
             self.jd_client.config.required_extensions().to_vec(),
             self.mode.clone(),
-            ehash_mint::ShareReportSender::Inactive,
+            self.ehash_report_sender.clone(),
         )
         .await
         {
@@ -590,6 +646,7 @@ impl JdcRuntime<TemplateProviderReady> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: ChannelManagerReady {
                 io: self.state.io,
                 channel_manager,
@@ -647,6 +704,7 @@ impl JdcRuntime<ChannelManagerReady> {
                     bitcoin_core_sv2: self.bitcoin_core_sv2,
                     jd_client: self.jd_client,
                     upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
                     state: UpstreamReady {
                         io: self.state.io,
                         channel_manager: self.state.channel_manager,
@@ -705,11 +763,13 @@ impl JdcRuntime<ChannelManagerReady> {
             .await;
 
         let open_channel = OpenExtendedMiningChannel {
-            user_identity: upstream_entry
-                .user_identity
-                .clone()
+            user_identity: self
+                .jd_client
+                .config
+                .jdc_signature()
+                .to_string()
                 .try_into()
-                .expect("user_identity fits in Str0255"),
+                .expect("jdc_signature fits in Str0255"),
             request_id: 1,
             nominal_hash_rate: 1_000_000.0,
             max_target: [0xff_u8; 32].into(),
@@ -744,6 +804,7 @@ impl JdcRuntime<ChannelManagerReady> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: UpstreamReady {
                 io: self.state.io,
                 channel_manager: self.state.channel_manager,
@@ -764,6 +825,7 @@ impl JdcRuntime<ChannelManagerReady> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: SoloMiningReady {
                 io: self.state.io,
                 channel_manager: self.state.channel_manager,
@@ -943,6 +1005,7 @@ impl JdcRuntime<UpstreamReady> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: Running { io: self.state.io },
         })
     }
@@ -970,6 +1033,7 @@ impl JdcRuntime<SoloMiningReady> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: Running { io: self.state.io },
         })
     }
@@ -1042,6 +1106,7 @@ impl JdcRuntime<Running> {
             bitcoin_core_sv2: self.bitcoin_core_sv2,
             jd_client: self.jd_client,
             upstream_addresses: self.upstream_addresses,
+            ehash_report_sender: self.ehash_report_sender,
             state: TemplateProviderReady { io: new_io },
         }
     }

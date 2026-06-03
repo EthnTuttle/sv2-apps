@@ -69,7 +69,7 @@ impl JobDeclaratorClient {
     /// 4. **Teardown:** Performs a coordinated graceful cleanup of all services and tasks upon
     ///    termination.
     pub async fn start(&self) -> Result<(), JDCErrorKind> {
-        let runtime = match JdcRuntime::<Init>::new(self.clone()) {
+        let runtime = match JdcRuntime::<Init>::new(self.clone()).await {
             Ok(runtime) => runtime,
             Err(e) => {
                 self.mark_stopped();

@@ -12,7 +12,9 @@ use stratum_apps::{
         handlers_sv2::{HandleMiningMessagesFromServerAsync, SupportedChannelTypes},
         mining_sv2::*,
         parsers_sv2::{AnyMessage, Mining, TemplateDistribution, Tlv},
-        template_distribution_sv2::RequestTransactionData,
+        template_distribution_sv2::{
+            RequestTransactionData, SetNewPrevHash as SetNewPrevHashTdp,
+        },
     },
     utils::types::Sv2Frame,
 };
@@ -24,6 +26,7 @@ use crate::{
         JDC_LOCAL_PREFIX_BYTES, JDC_MAX_CHANNELS,
     },
     error::{self, JDCError, JDCErrorKind},
+    jd_mode::{get_jd_mode, JdMode},
     utils::{create_close_channel_msg, validate_cached_share, UpstreamState},
 };
 
@@ -44,7 +47,7 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
         SupportedChannelTypes::Extended
     }
     fn is_work_selection_enabled_for_server(&self, _server_id: Option<usize>) -> bool {
-        true
+        get_jd_mode() != JdMode::PoolMining
     }
 
     // Handles an unexpected `OpenStandardMiningChannelSuccess` message from the upstream.
@@ -584,27 +587,174 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
         Ok(())
     }
 
-    // Handles `NewExtendedMiningJob` messages from upstream. JDC ignores it.
+    // Handles `NewExtendedMiningJob` messages from upstream.
+    //
+    // In PoolMining mode, forwards pool jobs to all downstream channels.
+    // In other modes (FullTemplate, CoinbaseOnly, SoloMining), JDC generates
+    // its own jobs so upstream jobs are ignored.
     async fn handle_new_extended_mining_job(
         &mut self,
         _server_id: Option<usize>,
         msg: NewExtendedMiningJob<'_>,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
-        warn!("⚠️ JDC does not expect jobs from the upstream server — ignoring.");
+        if get_jd_mode() != JdMode::PoolMining {
+            warn!("Received: {}", msg);
+            warn!("⚠️ JDC does not expect jobs from the upstream server — ignoring.");
+            return Ok(());
+        }
+
+        info!("Received pool job: {}", msg);
+        let msg_static = msg.clone().into_static();
+        let is_future = msg_static.is_future();
+        let pool_job_id = msg_static.job_id;
+
+        // Always cache the latest job from pool (needed for downstream server gate
+        // and for late-connecting miners). Future jobs become active on SetNewPrevHash.
+        self.last_pool_job
+            .set(Some(msg_static.clone()))
+            .map_err(JDCError::shutdown)?;
+
+        // Use pool job_id as a synthetic template_id for the mapping tables
+        let synthetic_template_id = pool_job_id as u64;
+
+        // Map synthetic template_id → upstream job_id so share forwarding works
+        if !is_future {
+            self.template_id_to_upstream_job_id
+                .insert(synthetic_template_id, pool_job_id);
+        }
+
+        // Forward to all downstream channels
+        let mut messages: Vec<RouteMessageTo> = Vec::new();
+        self.downstream.for_each(|downstream_id, downstream| {
+            let requires_standard_jobs = downstream.require_std_job.load(Ordering::Relaxed);
+            let (group_channel_id, empty_group_channel) = downstream
+                .group_channel
+                .with(|gc| (gc.get_group_channel_id(), gc.is_empty()))
+                .unwrap_or((0, true));
+
+            // Forward NewExtendedMiningJob to group channel (non-standard-job downstreams)
+            if !requires_standard_jobs && !empty_group_channel {
+                let mut forwarded_job = msg_static.clone();
+                forwarded_job.channel_id = group_channel_id;
+                messages.push((downstream_id, Mining::NewExtendedMiningJob(forwarded_job)).into());
+            }
+
+            // Update job_id → template_id mappings for all channels
+            if !is_future {
+                downstream.standard_channels.for_each(|channel_id, _| {
+                    self.downstream_channel_id_and_job_id_to_template_id.insert(
+                        (downstream_id, channel_id, pool_job_id).into(),
+                        synthetic_template_id,
+                    );
+                });
+                downstream.extended_channels.for_each(|channel_id, _| {
+                    self.downstream_channel_id_and_job_id_to_template_id.insert(
+                        (downstream_id, channel_id, pool_job_id).into(),
+                        synthetic_template_id,
+                    );
+                });
+            }
+        });
+
+        for message in messages {
+            let _ = message.forward(&self.channel_manager_io).await;
+        }
+
         Ok(())
     }
 
-    // Handles `SetNewPrevHash` messages from upstream. JDC ignores it.
+    // Handles `SetNewPrevHash` messages from upstream.
+    //
+    // In PoolMining mode, forwards the new prevhash to all downstream channels
+    // and updates internal state for share validation/forwarding.
+    // In other modes, JDC receives prevhash from the Template Provider, so
+    // upstream prevhash messages are ignored.
     async fn handle_set_new_prev_hash(
         &mut self,
         _server_id: Option<usize>,
         msg: SetNewPrevHash<'_>,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
-        warn!("Received: {}", msg);
-        warn!("⚠️ JDC does not expect prevhash updates from the upstream server — ignoring.");
+        if get_jd_mode() != JdMode::PoolMining {
+            warn!("Received: {}", msg);
+            warn!("⚠️ JDC does not expect prevhash updates from the upstream server — ignoring.");
+            return Ok(());
+        }
+
+        info!("Received pool prevhash: {}", msg);
+        let msg_static = msg.clone().into_static();
+        let pool_job_id = msg_static.job_id;
+
+        // Use pool job_id as synthetic template_id (consistent with handle_new_extended_mining_job)
+        let synthetic_template_id = pool_job_id as u64;
+
+        // Construct a TDP-format SetNewPrevHash for last_new_prev_hash
+        // This is used by share submission handlers to access prev_hash/nbits
+        let tdp_prev_hash = SetNewPrevHashTdp {
+            template_id: synthetic_template_id,
+            prev_hash: msg_static.prev_hash.clone(),
+            header_timestamp: msg_static.min_ntime,
+            n_bits: msg_static.nbits,
+            // Target derived from nbits for share validation
+            target: msg_static.prev_hash.clone(), // placeholder; actual target comes from SetTarget
+        };
+
+        // Cache pool prevhash
+        self.last_pool_prev_hash
+            .set(Some(msg_static.clone()))
+            .map_err(JDCError::shutdown)?;
+        // Update TDP-format prevhash (used by share handlers)
+        self.last_new_prev_hash
+            .set(Some(tdp_prev_hash.into_static()))
+            .map_err(JDCError::shutdown)?;
+        // Clear cached shares (new chain tip invalidates old shares)
+        self.cached_shares.clear();
+
+        // Map synthetic template_id → upstream job_id
+        self.template_id_to_upstream_job_id
+            .insert(synthetic_template_id, pool_job_id);
+
+        // Forward to all downstream channels
+        let mut messages: Vec<RouteMessageTo> = Vec::new();
+        self.downstream.for_each(|downstream_id, downstream| {
+            let requires_standard_jobs = downstream.require_std_job.load(Ordering::Relaxed);
+            let (group_channel_id, empty_group_channel) = downstream
+                .group_channel
+                .with(|gc| (gc.get_group_channel_id(), gc.is_empty()))
+                .unwrap_or((0, true));
+
+            // Forward SetNewPrevHash to group channel (non-standard-job downstreams)
+            if !requires_standard_jobs && !empty_group_channel {
+                let group_prev_hash = SetNewPrevHash {
+                    channel_id: group_channel_id,
+                    job_id: pool_job_id,
+                    prev_hash: msg_static.prev_hash.clone(),
+                    min_ntime: msg_static.min_ntime,
+                    nbits: msg_static.nbits,
+                };
+                messages.push((downstream_id, Mining::SetNewPrevHash(group_prev_hash)).into());
+            }
+
+            // Update job_id → template_id mappings for all channels
+            downstream.standard_channels.for_each(|channel_id, _| {
+                self.downstream_channel_id_and_job_id_to_template_id.insert(
+                    (downstream_id, channel_id, pool_job_id).into(),
+                    synthetic_template_id,
+                );
+            });
+            downstream.extended_channels.for_each(|channel_id, _| {
+                self.downstream_channel_id_and_job_id_to_template_id.insert(
+                    (downstream_id, channel_id, pool_job_id).into(),
+                    synthetic_template_id,
+                );
+            });
+        });
+
+        for message in messages {
+            let _ = message.forward(&self.channel_manager_io).await;
+        }
+
         Ok(())
     }
 

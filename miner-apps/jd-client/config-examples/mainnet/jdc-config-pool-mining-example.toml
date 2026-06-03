@@ -1,0 +1,48 @@
+# JDC Pool Mining config (Mining Protocol only, no JD)
+#
+# This config connects to a pool using only the Sv2 Mining Protocol.
+# No Job Declarator Server (JDS) or Template Provider is needed.
+# The pool provides all work; JDC forwards it to downstream miners
+# while reporting shares to ehash-mint for token issuance.
+listening_address = "0.0.0.0:34265"
+
+# Version support
+max_supported_version = 2
+min_supported_version = 2
+
+# Auth keys for encrypted connection to downstream miners
+authority_public_key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+authority_secret_key = "mkDLTBBRxdBv998612qipDYoTK3YUrqLe8uWw7gu3iXbSrn2n"
+cert_validity_sec = 3600
+
+# User identity sent to the pool (NOT miner hpubs — those stay internal)
+user_identity = "ehash-node-1"
+
+# Share settings
+shares_per_minute = 6.0
+share_batch_size = 10
+
+# JDC mode: POOLMINING accepts pool-provided work (no JD, no TP)
+mode = "POOLMINING"
+
+# Coinbase signature (included if pool supports it)
+jdc_signature = "ehash"
+
+# Protocol extensions
+supported_extensions = [
+    0x0002,  # Worker-Specific Hashrate Tracking
+]
+required_extensions = []
+
+# Pool connection (Mining Protocol only — no jds_address/jds_port needed)
+[[upstreams]]
+authority_pubkey = "9awtMD5KQgvRUh2yFbjVeT7b6hjipWcAsQHd6wEhgtDT9soosna"
+pool_address = "107.170.42.64"
+pool_port = 3333
+
+# ehash-mint integration for ecash token issuance
+[ehash_mint]
+enabled = true
+address = "127.0.0.1"
+port = 6000
+authority_pubkey = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"

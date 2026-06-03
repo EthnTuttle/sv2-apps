@@ -25,7 +25,7 @@ use crate::{
     channel_manager::ChannelManager,
     config::JobDeclaratorClientConfig,
     error::JDCErrorKind,
-    jd_mode::JDMode,
+    jd_mode::{set_jd_mode, JDMode},
     job_declarator::JobDeclarator,
     template_receiver::{
         bitcoin_core::{connect_to_bitcoin_core, BitcoinCoreSv2TDPConfig},
@@ -38,12 +38,14 @@ use crate::{
 mod channel_manager;
 pub mod config;
 mod downstream;
+pub mod ehash_mint;
 pub mod error;
 mod io_task;
 pub mod jd_mode;
 mod job_declarator;
 #[cfg(feature = "monitoring")]
 pub mod monitoring;
+pub mod pool_mining;
 mod template_receiver;
 mod upstream;
 pub mod utils;
@@ -104,6 +106,8 @@ impl JobDeclaratorClient {
 
         debug!("Channels initialized.");
 
+        let ehash_report_sender = ehash_mint::ShareReportSender::Inactive;
+
         let channel_manager = match ChannelManager::new(
             self.config.clone(),
             channel_manager_to_upstream_sender.clone(),
@@ -117,6 +121,7 @@ impl JobDeclaratorClient {
             self.config.supported_extensions().to_vec(),
             self.config.required_extensions().to_vec(),
             mode.clone(),
+            ehash_report_sender.clone(),
         )
         .await
         {
@@ -150,11 +155,11 @@ impl JobDeclaratorClient {
         let mut bitcoin_core_sv2_join_handle: Option<JoinHandle<()>> = None;
         let mut bitcoin_core_sv2_cancellation_token: Option<CancellationToken> = None;
 
-        match self.config.template_provider_type().clone() {
-            TemplateProviderType::Sv2Tp {
+        match self.config.template_provider_type().cloned() {
+            Some(TemplateProviderType::Sv2Tp {
                 address,
                 public_key,
-            } => {
+            }) => {
                 let template_receiver = match Sv2Tp::new(
                     address.clone(),
                     public_key,
@@ -191,13 +196,13 @@ impl JobDeclaratorClient {
 
                 info!("Sv2 Template Provider setup done");
             }
-            TemplateProviderType::BitcoinCoreIpc {
+            Some(TemplateProviderType::BitcoinCoreIpc {
                 version,
                 network,
                 data_dir,
                 fee_threshold,
                 min_interval,
-            } => {
+            }) => {
                 let unix_socket_path = match stratum_apps::tp_type::resolve_ipc_socket_path(
                     &network, data_dir,
                 ) {
@@ -243,6 +248,9 @@ impl JobDeclaratorClient {
                     .await,
                 );
             }
+            None => {
+                info!("No template provider configured (PoolMining mode)");
+            }
         }
 
         let mut upstream_addresses: Vec<_> = self
@@ -270,7 +278,66 @@ impl JobDeclaratorClient {
             )
             .await;
 
-        if self.config.mode == config::ConfigJDCMode::SoloMining {
+        if self.config.mode == config::ConfigJDCMode::PoolMining {
+            if upstream_addresses.is_empty() {
+                error!("No upstreams configured for PoolMining mode");
+                self.cancellation_token.cancel();
+            } else {
+                info!("Starting in pool mining mode (Mining Protocol only, no JD)");
+                set_jd_mode(jd_mode::JdMode::PoolMining);
+
+                // Try to connect to the first upstream (pool only, no JDS)
+                let upstream_entry = &upstream_addresses[0];
+                match pool_mining::initialize_upstream(
+                    upstream_entry,
+                    upstream_to_channel_manager_sender.clone(),
+                    channel_manager_to_upstream_receiver.clone(),
+                    self.cancellation_token.clone(),
+                    fallback_coordinator.clone(),
+                    task_manager.clone(),
+                    self.config.required_extensions().to_vec(),
+                )
+                .await
+                {
+                    Ok(upstream) => {
+                        upstream
+                            .start(
+                                self.config.min_supported_version(),
+                                self.config.max_supported_version(),
+                                self.cancellation_token.clone(),
+                                fallback_coordinator.clone(),
+                                task_manager.clone(),
+                            )
+                            .await;
+
+                        // In PoolMining mode, proactively open a channel with the pool
+                        // so we receive NewExtendedMiningJob before any downstream connects.
+                        use stratum_apps::stratum_core::mining_sv2::OpenExtendedMiningChannel;
+                        use stratum_apps::stratum_core::parsers_sv2::{AnyMessage, Mining};
+                        use stratum_apps::utils::types::Sv2Frame;
+
+                        let open_channel = OpenExtendedMiningChannel {
+                            user_identity: self.config.user_identity().to_string().try_into().unwrap(),
+                            request_id: 1,
+                            nominal_hash_rate: 1_000_000.0,
+                            max_target: [0xff_u8; 32].into(),
+                            min_extranonce_size: 6,
+                        };
+                        let message = Mining::OpenExtendedMiningChannel(open_channel).into_static();
+                        let sv2_frame: Sv2Frame = AnyMessage::Mining(message).try_into().unwrap();
+                        let _ = channel_manager_to_upstream_sender.send(sv2_frame).await;
+
+                        channel_manager
+                            .upstream_state
+                            .set(UpstreamState::Pending);
+                    }
+                    Err(e) => {
+                        error!("Failed to connect to pool in PoolMining mode: {:?}", e);
+                        set_jd_mode(jd_mode::JdMode::SoloMining);
+                    }
+                }
+            }
+        } else if self.config.mode == config::ConfigJDCMode::SoloMining {
             if !upstream_addresses.is_empty() {
                 warn!(
                     "Solo mining mode configured but upstreams are present - they will be ignored"
@@ -410,6 +477,7 @@ impl JobDeclaratorClient {
                         self.config.supported_extensions().to_vec(),
                         self.config.required_extensions().to_vec(),
                         mode.clone(),
+                        ehash_report_sender.clone(),
                     )
                     .await
                     {
@@ -676,8 +744,8 @@ impl JobDeclaratorClient {
                 upstream_len,
                 upstream_entry.pool_host,
                 upstream_entry.pool_port,
-                upstream_entry.jds_host,
-                upstream_entry.jds_port,
+                upstream_entry.jds_host.as_deref().unwrap_or("none"),
+                upstream_entry.jds_port.map(|p| p.to_string()).unwrap_or_else(|| "none".to_string()),
             );
 
             tokio::select! {
@@ -742,8 +810,8 @@ impl JobDeclaratorClient {
                             MAX_RETRIES,
                             upstream_entry.pool_host,
                             upstream_entry.pool_port,
-                            upstream_entry.jds_host,
-                            upstream_entry.jds_port,
+                            upstream_entry.jds_host.as_deref().unwrap_or("none"),
+                            upstream_entry.jds_port.map(|p| p.to_string()).unwrap_or_else(|| "none".to_string()),
                             e
                         );
                         if attempt == MAX_RETRIES {
@@ -751,8 +819,8 @@ impl JobDeclaratorClient {
                                 "Max retries reached for pool={}:{}, jds={}:{}, moving to next upstream",
                                 upstream_entry.pool_host,
                                 upstream_entry.pool_port,
-                                upstream_entry.jds_host,
-                                upstream_entry.jds_port,
+                                upstream_entry.jds_host.as_deref().unwrap_or("none"),
+                                upstream_entry.jds_port.map(|p| p.to_string()).unwrap_or_else(|| "none".to_string()),
                             );
                         }
                     }

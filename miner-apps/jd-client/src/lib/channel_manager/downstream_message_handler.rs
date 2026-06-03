@@ -3,7 +3,10 @@ use std::sync::atomic::Ordering;
 use stratum_apps::{
     stratum_core::{
         binary_sv2::Str0255,
-        bitcoin::{hashes::sha256d, Amount, Target},
+        bitcoin::{
+            hashes::{sha256d, Hash},
+            Amount, Target,
+        },
         channels_sv2::{
             client,
             outputs::deserialize_outputs,
@@ -32,7 +35,9 @@ use crate::{
     channel_manager::{
         ChannelManager, ChannelManagerIo, SharesOrderedByDiff, SOLO_FULL_EXTRANONCE_SIZE,
     },
+    ehash_mint::{PendingChannelShares, PendingShareData, ShareReportData},
     error::{self, JDCError, JDCErrorKind},
+    jd_mode::{get_jd_mode, JdMode},
     utils::{add_share_to_cache, create_close_channel_msg},
 };
 
@@ -455,6 +460,14 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
 
         info!(downstream_id, "Received: {}", msg);
         let request_id = msg.get_request_id_as_u32();
+
+        if get_jd_mode() == JdMode::PoolMining {
+            return self
+                .handle_open_extended_mining_channel_pool_mining(
+                    downstream_id, request_id, &user_identity, &msg,
+                )
+                .await;
+        }
 
         let nominal_hash_rate = msg.nominal_hash_rate;
         let requested_max_target = Target::from_le_bytes(msg.max_target.to_array());
@@ -890,6 +903,13 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
+        // Capture developer_mode before entering the closure
+        let developer_mode = self.is_developer_mode();
+        if developer_mode {
+            self.log_developer_mode_warning();
+            debug!("Developer mode: skipping PoW validation for standard share");
+        }
+
         let build_error = |code: &str| {
             Mining::SubmitSharesError(SubmitSharesError {
                 channel_id,
@@ -911,9 +931,16 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
             let validation = downstream.standard_channels.with_mut(&channel_id, |standard_channel| {
                 let mut messages: Vec<RouteMessageTo> = vec![];
 
-                let res = standard_channel.validate_share(msg.clone());
+                // In developer mode, skip PoW validation and treat share as valid
+                let res = if developer_mode {
+                    Ok(ShareValidationResult::Valid(Hash::all_zeros()))
+                } else {
+                    standard_channel.validate_share(msg.clone())
+                };
                 let mut is_downstream_share_valid = false;
                 let mut downstream_share_hash: Option<sha256d::Hash> = None;
+                let mut ehash_share_hash: Option<[u8; 32]> = None;
+                let mut ehash_block_found = false;
                 match res {
                     Ok(ShareValidationResult::Valid(share_hash)) => {
                         let share_accounting = standard_channel.get_share_accounting();
@@ -934,11 +961,14 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                         }
                         downstream_share_hash = Some(share_hash);
                         is_downstream_share_valid = true;
+                        ehash_share_hash = Some(share_hash.to_byte_array());
                     }
                     Ok(ShareValidationResult::BlockFound(share_hash, template_id, coinbase)) => {
                         info!("SubmitSharesStandard on downstream channel: 💰 Block Found!!! 💰{share_hash}");
                         downstream_share_hash = Some(share_hash);
                         is_downstream_share_valid = true;
+                        ehash_share_hash = Some(share_hash.to_byte_array());
+                        ehash_block_found = get_jd_mode() == JdMode::SoloMining;
                         if let Some(template_id) = template_id {
                             info!("SubmitSharesStandard: Propagating solution to the Template Provider.");
                             let solution = SubmitSolution {
@@ -988,6 +1018,71 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                 let upstream_job_id = template_id
                     .and_then(|tid| self.template_id_to_upstream_job_id.get_cloned(&tid));
 
+                // Send share report to ehash-mint if configured
+                if let Some(share_hash) = ehash_share_hash {
+                    // Calculate difficulty ratio: network_difficulty / channel_difficulty
+                    // Lower target = higher difficulty, so ratio = network_target / channel_target
+                    let channel_target_bytes = standard_channel.get_target().to_le_bytes();
+                    let network_target_bytes = prev_hash.target.inner_as_ref();
+                    // Convert targets to f64 for ratio calculation using first 8 bytes
+                    let difficulty_ratio = {
+                        let channel_val = u64::from_le_bytes(channel_target_bytes[0..8].try_into().unwrap_or([0u8; 8]));
+                        let network_val = u64::from_le_bytes(network_target_bytes[0..8].try_into().unwrap_or([1u8; 8]));
+                        if channel_val == 0 {
+                            0.001 // Fallback for regtest/edge cases
+                        } else {
+                            (network_val as f64) / (channel_val as f64)
+                        }
+                    };
+
+                    // Look up pubkey for this channel
+                    let registered_pubkey = self
+                        .ehash_pubkey_store
+                        .with(|store| store.get(downstream_id, channel_id).cloned())
+                        .map_err(JDCError::shutdown)?;
+                    if let Some(pubkey) = registered_pubkey {
+                        // Pubkey is registered - send share report directly
+                        let mut pubkey_bytes = [0u8; 33];
+                        pubkey_bytes.copy_from_slice(pubkey.as_bytes());
+                        let report = ShareReportData {
+                            pubkey: pubkey_bytes,
+                            share_hash,
+                            difficulty_ratio,
+                            block_found: ehash_block_found,
+                        };
+                        debug!(
+                            downstream_id,
+                            channel_id,
+                            difficulty_ratio,
+                            block_found = ehash_block_found,
+                            "Sending share report to ehash-mint"
+                        );
+                        self.ehash_report_sender.try_send_share(report);
+                    } else {
+                        // Pubkey not yet registered - buffer the share
+                        let key = (downstream_id, channel_id);
+                        let timeout_secs = self.ehash_pubkey_timeout_secs;
+                        let buffered_count = self.pending_ehash_shares.with_mut_or_insert_with(
+                            key,
+                            || PendingChannelShares::new(timeout_secs),
+                            |pending| {
+                                pending.push(PendingShareData {
+                                    share_hash,
+                                    difficulty_ratio,
+                                    block_found: ehash_block_found,
+                                });
+                                pending.shares.len()
+                            },
+                        );
+                        debug!(
+                            downstream_id,
+                            channel_id,
+                            buffered_count,
+                            "Buffered share pending RegisterChannelPubkey"
+                        );
+                    }
+                }
+
                 self.upstream_channel
                     .with(|maybe_upstream_channel| -> Result<(), Self::Error> {
                         let Some(upstream_channel) = maybe_upstream_channel.as_mut() else {
@@ -1012,7 +1107,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
 
                         match upstream_job_id {
                             // The presence of an `upstream_job_id` indicates that the upstream
-                            // has acknowledged the custom job (`SetCustomMiningJob.Success` was received by JDC) 
+                            // has acknowledged the custom job (`SetCustomMiningJob.Success` was received by JDC)
                             // and is ready to accept shares for it.
                             //
                             // We use optimistic mining: downstream miners are instructed to start
@@ -1023,7 +1118,13 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             // https://stratumprotocol.org/specification/06-job-declaration-protocol/#63-job-declaration-modes
                             Some(upstream_job_id) => {
                                 upstream_message.job_id = upstream_job_id;
-                                match upstream_channel.validate_share(upstream_message.clone()) {
+                                // In developer mode, skip upstream PoW validation
+                                let res = if developer_mode {
+                                    Ok(client::share_accounting::ShareValidationResult::Valid(Hash::all_zeros()))
+                                } else {
+                                    upstream_channel.validate_share(upstream_message.clone())
+                                };
+                                match res {
                                     Ok(client::share_accounting::ShareValidationResult::Valid(share_hash)) => {
                                         upstream_message.sequence_number =
                                             self.sequence_number_factory.fetch_add(1, Ordering::Relaxed);
@@ -1159,6 +1260,13 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
             client_id.expect("client_id must be present for downstream_id extraction");
         let negotiated_extensions = self.get_negotiated_extensions_with_client(client_id);
 
+        // Capture developer_mode before entering the closure
+        let developer_mode = self.is_developer_mode();
+        if developer_mode {
+            self.log_developer_mode_warning();
+            debug!("Developer mode: skipping PoW validation for extended share");
+        }
+
         let build_error = |code: &str| {
             Mining::SubmitSharesError(SubmitSharesError {
                 channel_id,
@@ -1197,9 +1305,26 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     None
                 };
 
-                let res = extended_channel.validate_share(msg.clone());
+                // In developer mode, skip PoW validation and treat share as valid.
+                // Generate a unique hash from share data to avoid duplicate detection.
+                let res = if developer_mode {
+                    use stratum_apps::stratum_core::bitcoin::hashes::sha256d;
+                    // Create unique hash from: downstream_id + channel_id + sequence + nonce + ntime
+                    let mut data = Vec::with_capacity(24);
+                    data.extend_from_slice(&(downstream_id as u64).to_le_bytes());
+                    data.extend_from_slice(&channel_id.to_le_bytes());
+                    data.extend_from_slice(&msg.sequence_number.to_le_bytes());
+                    data.extend_from_slice(&msg.nonce.to_le_bytes());
+                    data.extend_from_slice(&msg.ntime.to_le_bytes());
+                    let dev_hash = sha256d::Hash::hash(&data);
+                    Ok(ShareValidationResult::Valid(dev_hash.into()))
+                } else {
+                    extended_channel.validate_share(msg.clone())
+                };
                 let mut is_downstream_share_valid = false;
                 let mut downstream_share_hash: Option<sha256d::Hash> = None;
+                let mut ehash_share_hash: Option<[u8; 32]> = None;
+                let mut ehash_block_found = false;
                 match res {
                     Ok(ShareValidationResult::Valid(share_hash)) => {
                         let share_accounting = extended_channel.get_share_accounting();
@@ -1220,6 +1345,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                         }
                         downstream_share_hash = Some(share_hash);
                         is_downstream_share_valid = true;
+                        ehash_share_hash = Some(share_hash.to_byte_array());
                     }
                     Ok(ShareValidationResult::BlockFound(share_hash, template_id, coinbase)) => {
                         info!("SubmitSharesExtended on downstream channel: 💰 Block Found!!! 💰{share_hash}");
@@ -1243,6 +1369,9 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             new_shares_sum: share_accounting.get_last_batch_work_sum(),
                         };
                         is_downstream_share_valid = true;
+                        ehash_share_hash = Some(share_hash.to_byte_array());
+                        // Only report block found if we're solo mining (we get the coinbase)
+                        ehash_block_found = get_jd_mode() == JdMode::SoloMining;
                         messages.push((downstream.downstream_id, Mining::SubmitSharesSuccess(success)).into());
                     }
                     Err(err) => {
@@ -1275,6 +1404,71 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                 let upstream_job_id = template_id
                     .and_then(|tid| self.template_id_to_upstream_job_id.get_cloned(&tid));
 
+                // Send share report to ehash-mint if configured
+                if let Some(share_hash) = ehash_share_hash {
+                    // Calculate difficulty ratio: network_difficulty / channel_difficulty
+                    // Lower target = higher difficulty, so ratio = network_target / channel_target
+                    let channel_target_bytes = extended_channel.get_target().to_le_bytes();
+                    let network_target_bytes = prev_hash.target.inner_as_ref();
+                    // Convert targets to f64 for ratio calculation using first 8 bytes
+                    let difficulty_ratio = {
+                        let channel_val = u64::from_le_bytes(channel_target_bytes[0..8].try_into().unwrap_or([0u8; 8]));
+                        let network_val = u64::from_le_bytes(network_target_bytes[0..8].try_into().unwrap_or([1u8; 8]));
+                        if channel_val == 0 {
+                            0.001 // Fallback for regtest/edge cases
+                        } else {
+                            (network_val as f64) / (channel_val as f64)
+                        }
+                    };
+
+                    // Look up pubkey for this channel
+                    let registered_pubkey = self
+                        .ehash_pubkey_store
+                        .with(|store| store.get(downstream_id, channel_id).cloned())
+                        .map_err(JDCError::shutdown)?;
+                    if let Some(pubkey) = registered_pubkey {
+                        // Pubkey is registered - send share report directly
+                        let mut pubkey_bytes = [0u8; 33];
+                        pubkey_bytes.copy_from_slice(pubkey.as_bytes());
+                        let report = ShareReportData {
+                            pubkey: pubkey_bytes,
+                            share_hash,
+                            difficulty_ratio,
+                            block_found: ehash_block_found,
+                        };
+                        debug!(
+                            downstream_id,
+                            channel_id,
+                            difficulty_ratio,
+                            block_found = ehash_block_found,
+                            "Sending share report to ehash-mint"
+                        );
+                        self.ehash_report_sender.try_send_share(report);
+                    } else {
+                        // Pubkey not yet registered - buffer the share
+                        let key = (downstream_id, channel_id);
+                        let timeout_secs = self.ehash_pubkey_timeout_secs;
+                        let buffered_count = self.pending_ehash_shares.with_mut_or_insert_with(
+                            key,
+                            || PendingChannelShares::new(timeout_secs),
+                            |pending| {
+                                pending.push(PendingShareData {
+                                    share_hash,
+                                    difficulty_ratio,
+                                    block_found: ehash_block_found,
+                                });
+                                pending.shares.len()
+                            },
+                        );
+                        debug!(
+                            downstream_id,
+                            channel_id,
+                            buffered_count,
+                            "Buffered share pending RegisterChannelPubkey"
+                        );
+                    }
+                }
+
                 self.upstream_channel
                     .with(|maybe_upstream_channel| -> Result<(), Self::Error> {
                         let Some(upstream_channel) = maybe_upstream_channel.as_mut() else {
@@ -1299,7 +1493,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
 
                         match upstream_job_id {
                             // The presence of an `upstream_job_id` indicates that the upstream
-                            // has acknowledged the custom job (`SetCustomMiningJob.Success` was received by JDC) 
+                            // has acknowledged the custom job (`SetCustomMiningJob.Success` was received by JDC)
                             // and is ready to accept shares for it.
                             //
                             // We use optimistic mining: downstream miners are instructed to start
@@ -1310,7 +1504,13 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             // https://stratumprotocol.org/specification/06-job-declaration-protocol/#63-job-declaration-modes
                             Some(upstream_job_id) => {
                                 upstream_message.job_id = upstream_job_id;
-                                match upstream_channel.validate_share(upstream_message.clone()) {
+                                // In developer mode, skip upstream PoW validation
+                                let res = if developer_mode {
+                                    Ok(client::share_accounting::ShareValidationResult::Valid(Hash::all_zeros()))
+                                } else {
+                                    upstream_channel.validate_share(upstream_message.clone())
+                                };
+                                match res {
                                     Ok(client::share_accounting::ShareValidationResult::Valid(share_hash)) => {
                                         upstream_message.sequence_number =
                                             self.sequence_number_factory.fetch_add(1, Ordering::Relaxed);
@@ -1441,5 +1641,207 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
             0,
             MESSAGE_TYPE_SET_CUSTOM_MINING_JOB,
         )))
+    }
+}
+
+/// PoolMining-mode helpers for `ChannelManager`.
+impl ChannelManager {
+    /// Handles `OpenExtendedMiningChannel` when operating in PoolMining mode.
+    ///
+    /// Instead of building jobs from templates (as in SoloMining/JobDeclaration modes),
+    /// this uses the cached `last_pool_job` and `last_pool_prev_hash` received from the
+    /// upstream pool. If no pool job is available yet, the request is queued in
+    /// `pending_downstream_requests` for later processing when the pool sends its first job.
+    async fn handle_open_extended_mining_channel_pool_mining(
+        &mut self,
+        downstream_id: usize,
+        request_id: u32,
+        user_identity: &str,
+        msg: &OpenExtendedMiningChannel<'_>,
+    ) -> Result<(), <Self as HandleMiningMessagesFromClientAsync>::Error> {
+        let nominal_hash_rate = msg.nominal_hash_rate;
+        let requested_max_target =
+            Target::from_le_bytes(msg.max_target.inner_as_ref().try_into().unwrap());
+        let requested_min_rollable_extranonce_size = msg.min_extranonce_size;
+
+        let build_error = |code: &str| {
+            Mining::OpenMiningChannelError(OpenMiningChannelError {
+                request_id,
+                error_code: code.to_string().try_into().expect("valid error code"),
+            })
+        };
+
+        // Check if we have a cached pool job and prevhash
+        let last_pool_job = self.last_pool_job.get().map_err(JDCError::shutdown)?;
+        let last_pool_prev_hash = self.last_pool_prev_hash.get().map_err(JDCError::shutdown)?;
+        let (last_pool_job, last_pool_prev_hash) = match (last_pool_job, last_pool_prev_hash) {
+            (Some(job), Some(ph)) => (job, ph),
+            _ => {
+                // No pool job/prevhash yet - queue the request for later
+                info!(
+                    downstream_id,
+                    "PoolMining: no pool job/prevhash yet, queueing open channel request"
+                );
+                self.pending_downstream_requests
+                    .with(|pending| {
+                        pending.push_back((downstream_id, msg.clone().into_static()).into())
+                    })
+                    .map_err(JDCError::shutdown)?;
+                return Ok(());
+            }
+        };
+
+        let messages: Vec<RouteMessageTo> =
+            self.with_registered_downstream(downstream_id, |downstream| {
+                let mut messages: Vec<RouteMessageTo> = vec![];
+                let extended_channel_id =
+                    downstream.channel_id_factory.fetch_add(1, Ordering::Relaxed);
+
+                let extranonce_prefix = match self
+                    .extranonce_allocator
+                    .with(|allocator| {
+                        allocator.allocate_extended(requested_min_rollable_extranonce_size.into())
+                    })
+                    .map_err(JDCError::shutdown)?
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        error!(?e, "Extranonce prefix error");
+                        return Ok(vec![(
+                            downstream_id,
+                            build_error("min-extranonce-size-too-large"),
+                        )
+                            .into()]);
+                    }
+                };
+
+                let full_extranonce_size = self
+                    .upstream_channel
+                    .with(|channel| {
+                        channel
+                            .as_ref()
+                            .map(|channel| channel.get_full_extranonce_size())
+                            .unwrap_or(SOLO_FULL_EXTRANONCE_SIZE as usize)
+                    })
+                    .map_err(JDCError::shutdown)?;
+
+                let rollable_extranonce_size = full_extranonce_size - extranonce_prefix.len();
+                let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::shutdown)?;
+
+                let extended_channel = match ExtendedChannel::new_for_job_declaration_client(
+                    extended_channel_id,
+                    user_identity.to_string(),
+                    extranonce_prefix,
+                    requested_max_target,
+                    nominal_hash_rate,
+                    true,
+                    rollable_extranonce_size as u16,
+                    self.share_batch_size,
+                    self.shares_per_minute,
+                    pool_tag_string,
+                    self.miner_tag_string.clone(),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        error!(?e, "Failed to create ExtendedChannel");
+                        return match e {
+                            ExtendedChannelError::OpenChannelInvalidNominalHashrate(code) => {
+                                Ok(vec![(downstream_id, build_error(code)).into()])
+                            }
+                            other => Err(JDCError::disconnect(other, downstream_id)),
+                        };
+                    }
+                };
+
+                let group_channel_id = downstream
+                    .group_channel
+                    .with(|channel| channel.get_group_channel_id())
+                    .map_err(JDCError::shutdown)?;
+
+                // 1. Send OpenExtendedMiningChannelSuccess
+                let open_extended_mining_channel_success = OpenExtendedMiningChannelSuccess {
+                    request_id,
+                    channel_id: extended_channel_id,
+                    target: extended_channel.get_target().to_le_bytes().into(),
+                    extranonce_prefix: extended_channel
+                        .get_extranonce_prefix()
+                        .to_vec()
+                        .try_into()
+                        .expect("valid extranonce prefix"),
+                    extranonce_size: extended_channel.get_rollable_extranonce_size(),
+                    group_channel_id,
+                }
+                .into_static();
+
+                let full_extranonce_size = extended_channel.get_full_extranonce_size();
+
+                messages.push(
+                    (
+                        downstream_id,
+                        Mining::OpenExtendedMiningChannelSuccess(
+                            open_extended_mining_channel_success,
+                        ),
+                    )
+                        .into(),
+                );
+
+                // 2. Send last_pool_job as NewExtendedMiningJob (with adjusted channel_id)
+                let pool_job_id = last_pool_job.job_id;
+                let mut forwarded_job = last_pool_job.clone();
+                forwarded_job.channel_id = extended_channel_id;
+                messages
+                    .push((downstream_id, Mining::NewExtendedMiningJob(forwarded_job)).into());
+
+                // 3. Send last_pool_prev_hash as SetNewPrevHash (with adjusted channel_id)
+                let set_new_prev_hash_mining = SetNewPrevHash {
+                    channel_id: extended_channel_id,
+                    job_id: pool_job_id,
+                    prev_hash: last_pool_prev_hash.prev_hash.clone(),
+                    min_ntime: last_pool_prev_hash.min_ntime,
+                    nbits: last_pool_prev_hash.nbits,
+                };
+                messages
+                    .push((downstream_id, Mining::SetNewPrevHash(set_new_prev_hash_mining)).into());
+
+                // 4. Register the channel and update mappings
+                downstream
+                    .extended_channels
+                    .insert(extended_channel_id, extended_channel);
+
+                // Use pool job_id as synthetic template_id (consistent with upstream handler)
+                let synthetic_template_id = pool_job_id as u64;
+                self.downstream_channel_id_and_job_id_to_template_id.insert(
+                    (downstream_id, extended_channel_id, pool_job_id).into(),
+                    synthetic_template_id,
+                );
+                self.vardiff.insert(
+                    (downstream_id, extended_channel_id).into(),
+                    VardiffState::new().expect("Vardiff should instantiate."),
+                );
+
+                downstream
+                    .group_channel
+                    .with(|channel| {
+                        channel.add_channel_id(extended_channel_id, full_extranonce_size)
+                    })
+                    .map_err(JDCError::shutdown)?
+                    .map_err(|e| {
+                        error!("Failed to add channel id to group channel: {:?}", e);
+                        JDCError::shutdown(e)
+                    })?;
+
+                Ok(messages)
+            })?;
+
+        debug!(
+            count = messages.len(),
+            "handle_open_extended_mining_channel_pool_mining: forwarding messages"
+        );
+        for message in messages {
+            let _ = message.forward(&self.channel_manager_io).await;
+        }
+        debug!("handle_open_extended_mining_channel_pool_mining: done forwarding");
+
+        Ok(())
     }
 }

@@ -9,11 +9,15 @@ readme = "README.md"
 homepage = "https://stratumprotocol.org"
 repository = "https://github.com/stratum-mining/stratum"
 license = "MIT OR Apache-2.0"
-keywords = ["stratum", "mining", "bitcoin", "translator", "proxy"]
+keywords = ["stratum", "mining", "bitcoin", "protocol", "translator", "proxy"]
 
 [lib]
 name = "translator_sv2"
 path = "src/lib/mod.rs"
+
+[[bin]]
+name = "ehash-translator"
+path = "src/main.rs"
 
 [[bin]]
 name = "translator_sv2"
@@ -32,14 +36,18 @@ clap = { version = "4.5.39", features = ["derive"] }
 hex = "0.4.3"
 hotpath = "0.14.0"
 dashmap = "6.1.0"
+ehash-core = { path = "../../../../crates/ehash-core" }
+ehash-sv2 = { path = "../../../../crates/ehash-sv2" }
 
 [features]
 default = ["monitoring"]
 monitoring = ["stratum-apps/asic-rs-telemetry"]
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+developer_mode = []
 
 
 [dev-dependencies]
 sha2 = "0.10.6"
 toml = "1.1.2"
+

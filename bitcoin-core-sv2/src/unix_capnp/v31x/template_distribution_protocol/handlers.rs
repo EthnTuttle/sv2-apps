@@ -62,7 +62,7 @@ impl BitcoinCoreSv2TDP {
         Ok(())
     }
 
-    pub(crate) async fn handle_request_transaction_data(
+    pub async fn handle_request_transaction_data(
         &self,
         request_transaction_data: RequestTransactionData,
     ) -> Result<(), BitcoinCoreSv2TDPError> {
@@ -102,9 +102,7 @@ impl BitcoinCoreSv2TDP {
                     "Failed to send RequestTransactionDataError message: {:?}",
                     e
                 );
-                return Err(
-                    BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage,
-                );
+                return Err(BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage);
             }
 
             return Ok(());
@@ -168,7 +166,7 @@ impl BitcoinCoreSv2TDP {
         Ok(())
     }
 
-    pub(crate) async fn handle_submit_solution(
+    pub async fn handle_submit_solution(
         &self,
         submit_solution: SubmitSolution<'static>,
     ) -> Result<(), BitcoinCoreSv2TDPError> {
@@ -217,7 +215,7 @@ impl BitcoinCoreSv2TDP {
                 submit_solution,
                 self.thread_ipc_client.clone(),
                 self.thread_map.clone(),
-                &solutions_dir,
+                solution_block_dir,
             )
             .await
         {

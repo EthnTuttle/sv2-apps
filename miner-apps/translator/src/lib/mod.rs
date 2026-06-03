@@ -446,7 +446,7 @@ impl TranslatorSv2 {
         required_extensions: Vec<u16>,
         channel_manager_instance: Arc<ChannelManager>,
     ) -> Result<(), TproxyErrorKind> {
-        const MAX_RETRIES: usize = 3;
+        const MAX_RETRIES: usize = 30;
         let upstream_len = upstreams.len();
         for (i, upstream_entry) in upstreams.iter_mut().enumerate() {
             // Skip upstreams already marked as malicious. We’ve previously failed or
@@ -467,7 +467,7 @@ impl TranslatorSv2 {
             );
             for attempt in 1..=MAX_RETRIES {
                 info!("Connection attempt {}/{}...", attempt, MAX_RETRIES);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
 
                 match try_initialize_upstream(
                     upstream_entry,

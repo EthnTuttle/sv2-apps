@@ -12,6 +12,61 @@ use stratum_apps::{
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
 
+/// ehash-mint connection configuration.
+#[derive(Debug, Deserialize, Clone)]
+pub struct EhashMintConfig {
+    /// Whether ehash-mint integration is enabled
+    #[serde(default)]
+    pub enabled: bool,
+    /// Address of the ehash-mint Sv2 listener
+    pub address: Option<String>,
+    /// Port of the ehash-mint Sv2 listener
+    pub port: Option<u16>,
+    /// Authority public key of the ehash-mint (for Noise authentication)
+    pub authority_pubkey: Option<Secp256k1PublicKey>,
+    /// Optional path to fallback log file when connection is down and buffer is full.
+    /// Defaults to /tmp/ehash-reports-fallback.log
+    pub fallback_log_path: Option<PathBuf>,
+    /// Timeout in seconds for receiving RegisterChannelPubkey after channel open.
+    /// If exceeded, the downstream is disconnected. Defaults to 5 seconds.
+    #[serde(default)]
+    pub pubkey_timeout_secs: Option<u64>,
+}
+
+impl Default for EhashMintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: None,
+            port: None,
+            authority_pubkey: None,
+            fallback_log_path: None,
+            pubkey_timeout_secs: Some(5),
+        }
+    }
+}
+
+impl EhashMintConfig {
+    /// Returns the socket address for the ehash-mint if configured.
+    pub fn socket_addr(&self) -> Option<SocketAddr> {
+        match (self.enabled, &self.address, self.port) {
+            (true, Some(addr), Some(port)) => {
+                let addr_str = format!("{}:{}", addr, port);
+                addr_str.parse().ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Check if ehash-mint integration is properly configured.
+    pub fn is_configured(&self) -> bool {
+        self.enabled
+            && self.address.is_some()
+            && self.port.is_some()
+            && self.authority_pubkey.is_some()
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct JobDeclaratorClientConfig {
     // The address on which the JDC will listen for incoming connections when acting as an
@@ -28,12 +83,17 @@ pub struct JobDeclaratorClientConfig {
     /// The validity period (in seconds) for the certificate used in noise.
     cert_validity_sec: u64,
     /// The template provider type that this JDC will use.
-    template_provider_type: TemplateProviderType,
+    /// Optional in PoolMining mode where templates come from the pool.
+    #[serde(default)]
+    template_provider_type: Option<TemplateProviderType>,
     /// A list of upstream Job Declarator Servers (JDS) that this JDC can connect to.
     /// JDC can fallover between these upstreams.
     upstreams: Vec<Upstream>,
-    /// This is only used during solo-mining.
-    pub coinbase_reward_script: CoinbaseRewardScript,
+    /// This is only used during solo-mining when ehash-mint is NOT configured.
+    /// When ehash-mint is configured, the coinbase script is received from the mint
+    /// via `MintConnectionSetup` and this field is ignored.
+    #[serde(default)]
+    pub coinbase_reward_script: Option<CoinbaseRewardScript>,
     /// A signature string identifying this JDC instance.
     jdc_signature: String,
     /// The path to the log file where JDC will write logs.
@@ -50,7 +110,7 @@ pub struct JobDeclaratorClientConfig {
     /// its downstreams; see `channels_sv2` for sizing.
     #[serde(default)]
     max_past_jobs: Option<usize>,
-    /// JDC mode: FullTemplate, CoinbaseOnly, or SoloMining
+    /// JDC mode: FullTemplate, CoinbaseOnly, SoloMining, or PoolMining
     #[serde(deserialize_with = "deserialize_jdc_mode", default)]
     pub mode: ConfigJDCMode,
     /// Protocol extensions that the JDC supports (will accept if requested by downstream clients).
@@ -72,6 +132,15 @@ pub struct JobDeclaratorClientConfig {
     /// downstreams may request more.
     #[serde(default = "default_reserved_downstream_rollable_extranonce_size")]
     reserved_downstream_rollable_extranonce_size: u8,
+    /// ehash-mint configuration for ecash integration
+    #[serde(default)]
+    ehash_mint: EhashMintConfig,
+    /// Developer mode: skips share PoW validation (UNSAFE for production).
+    #[serde(default)]
+    developer_mode: bool,
+    /// Interval in minutes between developer mode warnings (default: 5).
+    #[serde(default = "default_developer_mode_warning_interval_mins")]
+    developer_mode_warning_interval_mins: u64,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -88,6 +157,10 @@ pub const DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE: u8 = 8;
 
 fn default_reserved_downstream_rollable_extranonce_size() -> u8 {
     DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE
+}
+
+fn default_developer_mode_warning_interval_mins() -> u64 {
+    5
 }
 
 impl JobDeclaratorClientConfig {
@@ -119,9 +192,9 @@ impl JobDeclaratorClientConfig {
             authority_public_key: pool_config.authority_public_key,
             authority_secret_key: pool_config.authority_secret_key,
             cert_validity_sec,
-            template_provider_type,
+            template_provider_type: Some(template_provider_type),
             upstreams,
-            coinbase_reward_script: protocol_config.coinbase_reward_script,
+            coinbase_reward_script: Some(protocol_config.coinbase_reward_script),
             jdc_signature,
             log_file: None,
             shares_per_minute,
@@ -135,6 +208,9 @@ impl JobDeclaratorClientConfig {
             reserved_downstream_rollable_extranonce_size:
                 reserved_downstream_rollable_extranonce_size
                     .unwrap_or(DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE),
+            ehash_mint: EhashMintConfig::default(),
+            developer_mode: false,
+            developer_mode_warning_interval_mins: default_developer_mode_warning_interval_mins(),
         }
     }
 
@@ -151,6 +227,16 @@ impl JobDeclaratorClientConfig {
     /// Returns the miner management CIDRs used for telemetry discovery.
     pub fn miner_telemetry_cidrs(&self) -> &[String] {
         &self.miner_telemetry.cidrs
+    }
+
+    /// Returns the ehash-mint configuration.
+    pub fn ehash_mint(&self) -> &EhashMintConfig {
+        &self.ehash_mint
+    }
+
+    /// Returns the timeout in seconds for receiving RegisterChannelPubkey.
+    pub fn ehash_pubkey_timeout_secs(&self) -> Option<u64> {
+        self.ehash_mint.pubkey_timeout_secs
     }
 
     /// Returns the listening address of the Job Declarator Client.
@@ -180,9 +266,9 @@ impl JobDeclaratorClientConfig {
         self.cert_validity_sec
     }
 
-    /// Returns the template provider type.
-    pub fn template_provider_type(&self) -> &TemplateProviderType {
-        &self.template_provider_type
+    /// Returns the template provider type (if configured).
+    pub fn template_provider_type(&self) -> Option<&TemplateProviderType> {
+        self.template_provider_type.as_ref()
     }
 
     /// Returns the minimum supported version.
@@ -201,9 +287,15 @@ impl JobDeclaratorClientConfig {
     }
 
     pub fn get_txout(&self) -> TxOut {
+        let script_pubkey = self
+            .coinbase_reward_script
+            .as_ref()
+            .expect("coinbase_reward_script must be set when ehash-mint is not configured")
+            .script_pubkey()
+            .to_owned();
         TxOut {
             value: Amount::from_sat(0),
-            script_pubkey: self.coinbase_reward_script.script_pubkey(),
+            script_pubkey,
         }
     }
 
@@ -250,6 +342,16 @@ impl JobDeclaratorClientConfig {
     pub fn reserved_downstream_rollable_extranonce_size(&self) -> u8 {
         self.reserved_downstream_rollable_extranonce_size
     }
+
+    /// Returns whether developer mode is enabled.
+    pub fn is_developer_mode(&self) -> bool {
+        self.developer_mode
+    }
+
+    /// Returns the developer mode warning interval in minutes.
+    pub fn developer_mode_warning_interval_mins(&self) -> u64 {
+        self.developer_mode_warning_interval_mins
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq)]
@@ -259,6 +361,7 @@ pub enum ConfigJDCMode {
     FullTemplate,
     CoinbaseOnly,
     SoloMining,
+    PoolMining,
 }
 
 impl std::str::FromStr for ConfigJDCMode {
@@ -269,8 +372,9 @@ impl std::str::FromStr for ConfigJDCMode {
             "FULLTEMPLATE" => Ok(ConfigJDCMode::FullTemplate),
             "COINBASEONLY" => Ok(ConfigJDCMode::CoinbaseOnly),
             "SOLOMINING" => Ok(ConfigJDCMode::SoloMining),
+            "POOLMINING" => Ok(ConfigJDCMode::PoolMining),
             _ => Err(format!(
-                "unknown JDC mode `{s}`, expected FullTemplate, CoinbaseOnly, SoloMining"
+                "unknown JDC mode `{s}`, expected FullTemplate, CoinbaseOnly, SoloMining, PoolMining"
             )),
         }
     }
@@ -336,10 +440,13 @@ pub struct Upstream {
     // The address of the upstream pool's main server.
     pub pool_address: String,
     pub pool_port: u16,
-    // The network address of the JDS.
-    pub jds_address: String,
-    pub jds_port: u16,
-    pub user_identity: String,
+    // The network address of the JDS (optional in PoolMining mode).
+    #[serde(default)]
+    pub jds_address: Option<String>,
+    #[serde(default)]
+    pub jds_port: Option<u16>,
+    #[serde(default)]
+    pub user_identity: Option<String>,
 }
 
 impl Upstream {
@@ -356,9 +463,9 @@ impl Upstream {
             authority_pubkey,
             pool_address,
             pool_port,
-            jds_address,
-            jds_port,
-            user_identity,
+            jds_address: Some(jds_address),
+            jds_port: Some(jds_port),
+            user_identity: Some(user_identity),
         }
     }
 }
@@ -391,21 +498,22 @@ mod tests {
             "#
         );
         let upstream: Upstream = toml::from_str(&toml).unwrap();
-        assert_eq!(upstream.user_identity, "bc1qfallback.worker");
+        assert_eq!(upstream.user_identity.unwrap(), "bc1qfallback.worker");
     }
 
     #[test]
-    fn test_upstream_user_identity_toml_absent_is_rejected() {
+    fn test_upstream_user_identity_toml_absent() {
+        // ehash: user_identity, jds_address and jds_port are optional (PoolMining mode has
+        // no JDS; the user identity falls back to the default when absent).
         let toml = format!(
             r#"
             authority_pubkey = "{TEST_PUBKEY}"
             pool_address = "127.0.0.1"
             pool_port = 3333
-            jds_address = "127.0.0.1"
-            jds_port = 3334
             "#
         );
-        assert!(toml::from_str::<Upstream>(&toml).is_err());
+        let upstream: Upstream = toml::from_str(&toml).unwrap();
+        assert!(upstream.user_identity.is_none());
     }
 
     #[test]
@@ -421,7 +529,7 @@ mod tests {
             "#
         );
         let upstream: Upstream = toml::from_str(&toml).unwrap();
-        assert_eq!(upstream.user_identity, "");
+        assert_eq!(upstream.user_identity.unwrap(), "");
     }
 }
 

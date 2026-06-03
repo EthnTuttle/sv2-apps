@@ -20,7 +20,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     channel_manager::{ChannelManager, DeclaredJob},
+    ehash_mint::ChainTipUpdateData,
     error::{self, JDCError, JDCErrorKind},
+    jd_mode::{JdMode, get_jd_mode},
     utils::UpstreamState,
 };
 
@@ -509,6 +511,25 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         self.last_new_prev_hash
             .set(Some(msg.clone()))
             .map_err(JDCError::shutdown)?;
+
+        // Send chain tip update to ehash-mint in solo mining mode.
+        // This enables confirmation counting and orphan detection.
+        if get_jd_mode() == JdMode::SoloMining {
+            let prev_hash_bytes: [u8; 32] = msg
+                .prev_hash
+                .inner_as_ref()
+                .try_into()
+                .expect("prev_hash should be 32 bytes");
+
+            let height = self.estimated_block_height.fetch_add(1, Ordering::Relaxed);
+            let update = ChainTipUpdateData {
+                prev_hash: prev_hash_bytes,
+                height,
+            };
+
+            self.ehash_report_sender.try_send_chain_tip(update);
+        }
+
         self.last_declare_job_store.for_each_mut(|_, declared_job| {
             if declared_job.template.future_template
                 && declared_job.template.template_id == msg.template_id

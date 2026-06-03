@@ -338,7 +338,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
     /// malicious". Once an upstream is flagged we skip it on future loops
     /// to avoid hammering known-bad endpoints during failover.
     async fn initialize_upstream(&mut self) -> Result<(), TproxyErrorKind> {
-        const MAX_RETRIES: usize = 3;
+        const MAX_RETRIES: usize = 30;
         let upstream_len = self.upstream_addresses.len();
 
         for i in 0..upstream_len {
@@ -359,7 +359,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
 
             for attempt in 1..=MAX_RETRIES {
                 info!("Connection attempt {}/{}...", attempt, MAX_RETRIES);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
 
                 let upstream_entry = &self.upstream_addresses[i];
                 match self.try_initialize_upstream_single(upstream_entry).await {

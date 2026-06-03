@@ -12,6 +12,7 @@ use stratum_apps::{
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
         bitcoin::{TxOut, consensus::Encodable},
+        mining_sv2::OpenExtendedMiningChannel,
         parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
     },
     task_manager::TaskManager,
@@ -24,9 +25,11 @@ use crate::{
     JobDeclaratorClient,
     channel_manager::ChannelManager,
     config::ConfigJDCMode,
+    ehash_mint,
     error::{Action, JDCError, JDCErrorKind, JDCResult},
     jd_mode::JDMode,
     job_declarator::JobDeclarator,
+    pool_mining,
     template_receiver::{
         bitcoin_core::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
         sv2_tp::Sv2Tp,
@@ -324,7 +327,7 @@ impl JdcRuntime<Init> {
                 jds_port: u.jds_port,
                 authority_pubkey: u.authority_pubkey,
                 tried_or_flagged: false,
-                user_identity: u.user_identity.clone(),
+                user_identity: u.user_identity.clone().unwrap_or_default(),
             })
             .collect();
 
@@ -413,11 +416,11 @@ impl JdcRuntime<IoReady> {
     ) -> Result<JdcRuntime<TemplateProviderReady>, (JDCErrorKind, JdcRuntime<IoReady>)> {
         let mut bitcoin_core_sv2: Option<BitcoinCoreSv2Handle> = None;
 
-        match self.jd_client.config.template_provider_type().clone() {
-            TemplateProviderType::Sv2Tp {
+        match self.jd_client.config.template_provider_type().cloned() {
+            Some(TemplateProviderType::Sv2Tp {
                 address,
                 public_key,
-            } => {
+            }) => {
                 let template_receiver = match Sv2Tp::new(
                     address.clone(),
                     public_key,
@@ -448,13 +451,13 @@ impl JdcRuntime<IoReady> {
 
                 info!("Sv2 Template Provider setup done");
             }
-            TemplateProviderType::BitcoinCoreIpc {
+            Some(TemplateProviderType::BitcoinCoreIpc {
                 version,
                 network,
                 data_dir,
                 fee_threshold,
                 min_interval,
-            } => {
+            }) => {
                 let unix_socket_path = match resolve_ipc_socket_path(&network, data_dir) {
                     Some(unix_socket_path) => unix_socket_path,
                     None => {
@@ -495,6 +498,9 @@ impl JdcRuntime<IoReady> {
                     cancellation_token: bitcoin_core_cancellation_token,
                 });
             }
+            None => {
+                info!("No template provider configured (PoolMining mode)");
+            }
         }
 
         Ok(JdcRuntime {
@@ -517,6 +523,17 @@ impl JdcRuntime<TemplateProviderReady> {
 
         if runtime.jd_client.config.mode == ConfigJDCMode::SoloMining {
             return Ok(runtime.into_solo_mining().start_services().await?);
+        }
+
+        if runtime.jd_client.config.mode == ConfigJDCMode::PoolMining {
+            return match runtime.try_pool_mining().await {
+                Ok(upstream_ready) => Ok(upstream_ready.start_services().await?),
+                Err((JDCErrorKind::NoUpstreamConfig(mode), runtime)) => {
+                    error!("No upstreams configured for PoolMining mode");
+                    Err((JDCErrorKind::NoUpstreamConfig(mode), runtime).into())
+                }
+                Err((_, runtime)) => Ok(runtime.into_solo_mining().start_services().await?),
+            };
         }
 
         match runtime.try_upstream().await {
@@ -556,6 +573,7 @@ impl JdcRuntime<TemplateProviderReady> {
             self.jd_client.config.supported_extensions().to_vec(),
             self.jd_client.config.required_extensions().to_vec(),
             self.mode.clone(),
+            ehash_mint::ShareReportSender::Inactive,
         )
         .await
         {
@@ -642,6 +660,97 @@ impl JdcRuntime<ChannelManagerReady> {
         }
     }
 
+    /// Connects to the first configured pool over the Mining Protocol only (no JDS) and
+    /// proactively opens an extended channel so pool jobs arrive before any downstream connects.
+    async fn try_pool_mining(
+        self,
+    ) -> Result<JdcRuntime<UpstreamReady>, (JDCErrorKind, JdcRuntime<ChannelManagerReady>)> {
+        let Some(upstream_entry) = self.upstream_addresses.first().cloned() else {
+            return Err((
+                JDCErrorKind::NoUpstreamConfig(self.jd_client.config.mode),
+                self,
+            ));
+        };
+
+        info!("Starting in pool mining mode (Mining Protocol only, no JD)");
+        self.mode.set_pool_mining();
+
+        let upstream = match pool_mining::initialize_upstream(
+            &upstream_entry,
+            self.state.io.upstream_to_channel_manager_sender.clone(),
+            self.state.io.channel_manager_to_upstream_receiver.clone(),
+            self.jd_client.cancellation_token.clone(),
+            self.fallback_coordinator.clone(),
+            self.task_manager.clone(),
+            self.jd_client.config.required_extensions().to_vec(),
+        )
+        .await
+        {
+            Ok(upstream) => upstream,
+            Err(e) => {
+                error!("Failed to connect to pool in PoolMining mode: {:?}", e);
+                self.mode.set_solo_mining();
+                return Err((e.kind, self));
+            }
+        };
+
+        upstream
+            .start(
+                self.jd_client.config.min_supported_version(),
+                self.jd_client.config.max_supported_version(),
+                self.jd_client.cancellation_token.clone(),
+                self.fallback_coordinator.clone(),
+                self.task_manager.clone(),
+            )
+            .await;
+
+        let open_channel = OpenExtendedMiningChannel {
+            user_identity: upstream_entry
+                .user_identity
+                .clone()
+                .try_into()
+                .expect("user_identity fits in Str0255"),
+            request_id: 1,
+            nominal_hash_rate: 1_000_000.0,
+            max_target: [0xff_u8; 32].into(),
+            min_extranonce_size: 6,
+        };
+        match OutboundFrame::from_message(MiningOwned::OpenExtendedMiningChannel(open_channel)) {
+            Ok(frame) => {
+                _ = self
+                    .state
+                    .io
+                    .channel_manager_to_upstream_sender
+                    .send(frame)
+                    .await;
+            }
+            Err(e) => error!("Failed to encode OpenExtendedMiningChannel: {e:?}"),
+        }
+
+        self.state
+            .channel_manager
+            .set_user_identity(upstream_entry.user_identity.clone());
+        self.state
+            .channel_manager
+            .upstream_state
+            .set(UpstreamState::Pending);
+
+        Ok(JdcRuntime {
+            miner_coinbase_outputs: self.miner_coinbase_outputs,
+            encoded_outputs: self.encoded_outputs,
+            mode: self.mode,
+            fallback_coordinator: self.fallback_coordinator,
+            task_manager: self.task_manager,
+            bitcoin_core_sv2: self.bitcoin_core_sv2,
+            jd_client: self.jd_client,
+            upstream_addresses: self.upstream_addresses,
+            state: UpstreamReady {
+                io: self.state.io,
+                channel_manager: self.state.channel_manager,
+            },
+        })
+    }
+
     fn into_solo_mining(self) -> JdcRuntime<SoloMiningReady> {
         info!("Starting in solo mining mode");
         self.mode.set_solo_mining();
@@ -675,8 +784,11 @@ impl JdcRuntime<ChannelManagerReady> {
                 upstream_len,
                 upstream_entry.pool_host,
                 upstream_entry.pool_port,
-                upstream_entry.jds_host,
-                upstream_entry.jds_port,
+                upstream_entry.jds_host.as_deref().unwrap_or("none"),
+                upstream_entry
+                    .jds_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
             );
 
             tokio::select! {
@@ -737,8 +849,11 @@ impl JdcRuntime<ChannelManagerReady> {
                             MAX_RETRIES,
                             upstream_entry.pool_host,
                             upstream_entry.pool_port,
-                            upstream_entry.jds_host,
-                            upstream_entry.jds_port,
+                            upstream_entry.jds_host.as_deref().unwrap_or("none"),
+                            upstream_entry
+                                .jds_port
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "none".to_string()),
                             e
                         );
                         if attempt == MAX_RETRIES {
@@ -746,8 +861,11 @@ impl JdcRuntime<ChannelManagerReady> {
                                 "Max retries reached for pool={}:{}, jds={}:{}, moving to next upstream",
                                 upstream_entry.pool_host,
                                 upstream_entry.pool_port,
-                                upstream_entry.jds_host,
-                                upstream_entry.jds_port,
+                                upstream_entry.jds_host.as_deref().unwrap_or("none"),
+                                upstream_entry
+                                    .jds_port
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "none".to_string()),
                             );
                         }
                     }

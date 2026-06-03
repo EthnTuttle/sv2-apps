@@ -16,6 +16,14 @@ keywords = ["stratum", "mining", "bitcoin", "protocol"]
 name = "jd_client_sv2"
 path = "src/lib/mod.rs"
 
+[[bin]]
+name = "ehash-jdc"
+path = "src/main.rs"
+
+[[bin]]
+name = "jd_client_sv2"
+path = "src/main.rs"
+
 [dependencies]
 stratum-apps = { version = "0.8.0", path = "../../stratum-apps", features = ["jd_client"] }
 async-channel = "1.5.1"
@@ -26,6 +34,9 @@ tracing = { version = "0.1" }
 clap = { version = "4.5.39", features = ["derive"] }
 hex = "0.4.3"
 hotpath = "0.14.0"
+ehash-core = { path = "../../../../crates/ehash-core" }
+ehash-sv2 = { path = "../../../../crates/ehash-sv2" }
+serde_json = "1.0"
 
 [dev-dependencies]
 toml = "1.1.2"
@@ -35,3 +46,4 @@ default = ["monitoring"]
 monitoring = ["stratum-apps/asic-rs-telemetry"]
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+developer_mode = []

@@ -5,3 +5,36 @@ members = [
     "jd-client",
     "translator",
 ]
+
+exclude = [
+    "mining-device"
+]
+
+# Workspace dependencies required by stratum fork crates (e.g. sv1_api uses workspace = true)
+[workspace.dependencies]
+bitcoin = "0.32.5"
+bitcoin_hashes = "0.3.2"
+byteorder = "1.2.7"
+serde = { version = "1.0.89", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.64", default-features = false, features = ["alloc"] }
+tracing = "0.1"
+quickcheck = ">= 1.0.3, < 1.1"
+quickcheck_macros = ">= 1.0.0, < 1.1"
+
+# Patch all stratum crates to use our local fork (ehash support, PoolMining share validation)
+[patch.crates-io]
+binary_sv2 = { path = "../../stratum/sv2/binary-sv2" }
+derive_codec_sv2 = { path = "../../stratum/sv2/binary-sv2/derive_codec" }
+buffer_sv2 = { path = "../../stratum/sv2/buffer-sv2" }
+framing_sv2 = { path = "../../stratum/sv2/framing-sv2" }
+codec_sv2 = { path = "../../stratum/sv2/codec-sv2" }
+noise_sv2 = { path = "../../stratum/sv2/noise-sv2" }
+common_messages_sv2 = { path = "../../stratum/sv2/subprotocols/common-messages" }
+mining_sv2 = { path = "../../stratum/sv2/subprotocols/mining" }
+job_declaration_sv2 = { path = "../../stratum/sv2/subprotocols/job-declaration" }
+template_distribution_sv2 = { path = "../../stratum/sv2/subprotocols/template-distribution" }
+extensions_sv2 = { path = "../../stratum/sv2/extensions-sv2" }
+parsers_sv2 = { path = "../../stratum/sv2/parsers-sv2" }
+handlers_sv2 = { path = "../../stratum/sv2/handlers-sv2" }
+channels_sv2 = { path = "../../stratum/sv2/channels-sv2" }
+stratum-core = { path = "../../stratum/stratum-core" }

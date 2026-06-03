@@ -14,6 +14,7 @@ use crate::config::JobDeclaratorClientConfig;
 mod channel_manager;
 pub mod config;
 mod downstream;
+pub mod ehash_mint;
 pub mod error;
 mod io_task;
 pub mod jd_mode;
@@ -21,6 +22,7 @@ mod jdc_runtime;
 mod job_declarator;
 #[cfg(feature = "monitoring")]
 pub mod monitoring;
+pub mod pool_mining;
 mod template_receiver;
 mod upstream;
 pub mod utils;

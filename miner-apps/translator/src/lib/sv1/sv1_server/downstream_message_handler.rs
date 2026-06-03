@@ -153,6 +153,14 @@ impl IsServer for Sv1Server {
                         );
                         return Ok(SubmitOutcome::Rejected(SubmitError::JobNotFound));
                     };
+                    // Check if developer mode is enabled (skips PoW validation for testing).
+                    // Developer mode is a compile-time feature that must be explicitly enabled.
+                    // When enabled, shares with valid job_ids are accepted without PoW
+                    // verification. This is useful for simulated miners that don't produce real
+                    // proof-of-work.
+                    let developer_mode =
+                        self.config.downstream_difficulty_config.is_developer_mode();
+
                     let share_hash = match validate_sv1_share(
                         request,
                         job_context.target,
@@ -160,7 +168,11 @@ impl IsServer for Sv1Server {
                         data.version_rolling_mask.clone(),
                         job.clone(),
                     ) {
-                        Ok(Sv1ShareValidationOutcome::MeetsTarget(hash)) => hash,
+                        Ok(Sv1ShareValidationOutcome::MeetsTarget(hash)) => Some(hash),
+                        _ if developer_mode => {
+                            debug!("Developer mode: skipping PoW validation for share");
+                            None
+                        }
                         Ok(Sv1ShareValidationOutcome::DoesNotMeetTarget) => {
                             return Ok(SubmitOutcome::Rejected(SubmitError::LowDifficultyShare));
                         }
@@ -170,7 +182,9 @@ impl IsServer for Sv1Server {
                         }
                     };
 
-                    if !data.accepted_share_hashes.insert_if_new(share_hash) {
+                    if let Some(share_hash) = share_hash
+                        && !data.accepted_share_hashes.insert_if_new(share_hash)
+                    {
                         return Ok(SubmitOutcome::Rejected(SubmitError::DuplicateShare));
                     }
 

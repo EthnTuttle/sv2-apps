@@ -10,6 +10,8 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 use async_channel::{Receiver, Sender, unbounded};
 #[cfg(feature = "monitoring")]
 use stratum_apps::monitoring::client::Sv2ClientKind;
+
+use crate::ehash_mint::RegisterChannelPubkeyData;
 use stratum_apps::{
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
@@ -55,6 +57,8 @@ pub struct DownstreamIo {
     channel_manager_receiver: Receiver<(MiningOwned, Option<Vec<Tlv>>)>,
     downstream_sender: Sender<OutboundFrame>,
     downstream_receiver: Receiver<InboundFrame>,
+    /// Sender for ehash extension messages (RegisterChannelPubkey) to channel manager.
+    pub ehash_sender: Option<Sender<RegisterChannelPubkeyData>>,
 }
 
 impl DownstreamIo {
@@ -170,6 +174,7 @@ impl Downstream {
         task_manager: Arc<TaskManager>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
+        ehash_sender: Option<Sender<RegisterChannelPubkeyData>>,
     ) -> Self {
         let (noise_stream_reader, noise_stream_writer) = noise_stream.into_split();
         let (inbound_tx, inbound_rx) = unbounded::<InboundFrame>();
@@ -193,6 +198,7 @@ impl Downstream {
             channel_manager_sender,
             downstream_sender: outbound_tx,
             downstream_receiver: inbound_rx,
+            ehash_sender,
         };
 
         Downstream {
@@ -366,6 +372,14 @@ impl Downstream {
             .map_err(|error| JDCError::disconnect(error, self.downstream_id))?;
         let header = sv2_frame.header();
         let payload = sv2_frame.payload();
+
+        // Check for ehash extension messages before standard parsing
+        // ehash messages have extension_type = 0x0100 (EHASH_EXTENSION_TYPE)
+        let extension_type = header.ext_type_without_channel_msg();
+        if extension_type == ehash_sv2::EHASH_EXTENSION_TYPE {
+            return self.handle_ehash_message(header, payload).await;
+        }
+
         let negotiated_extensions = self
             .negotiated_extensions
             .get()
@@ -396,6 +410,95 @@ impl Downstream {
                 return Ok(());
             }
         }
+        Ok(())
+    }
+
+    /// Handle ehash extension messages (extension_type = 0x0100).
+    ///
+    /// Currently handles:
+    /// - RegisterChannelPubkey (0x02): Register hpub for a channel after mining.authorize
+    async fn handle_ehash_message(
+        &mut self,
+        header: stratum_apps::stratum_core::framing_sv2::header::Header,
+        payload: &mut [u8],
+    ) -> JDCResult<(), error::Downstream> {
+        use ehash_sv2::{EhashMessage, MSG_TYPE_REGISTER_CHANNEL_PUBKEY};
+
+        let msg_type = header.msg_type();
+
+        match msg_type {
+            MSG_TYPE_REGISTER_CHANNEL_PUBKEY => {
+                // Parse RegisterChannelPubkey message
+                let ehash_msg: EhashMessage = (header, payload).try_into().map_err(|e| {
+                    error!(?e, "Failed to parse RegisterChannelPubkey message");
+                    JDCError::disconnect(
+                        JDCErrorKind::UnexpectedMessage(ehash_sv2::EHASH_EXTENSION_TYPE, msg_type),
+                        self.downstream_id,
+                    )
+                })?;
+
+                if let EhashMessage::RegisterChannelPubkey(register_msg) = ehash_msg {
+                    debug!(
+                        downstream_id = self.downstream_id,
+                        channel_id = register_msg.channel_id,
+                        pubkey = %register_msg.pubkey_hex(),
+                        "Received RegisterChannelPubkey"
+                    );
+
+                    // Convert to EhashPubkey
+                    let pubkey = ehash_core::EhashPubkey::from_bytes(register_msg.pubkey_bytes())
+                        .map_err(|e| {
+                        error!(?e, "Invalid pubkey in RegisterChannelPubkey");
+                        JDCError::disconnect(
+                            JDCErrorKind::UnexpectedMessage(
+                                ehash_sv2::EHASH_EXTENSION_TYPE,
+                                msg_type,
+                            ),
+                            self.downstream_id,
+                        )
+                    })?;
+
+                    // Send to channel manager via the ehash channel
+                    let data = crate::ehash_mint::RegisterChannelPubkeyData {
+                        downstream_id: self.downstream_id,
+                        channel_id: register_msg.channel_id,
+                        pubkey,
+                    };
+
+                    if let Some(ref ehash_sender) = self.downstream_io.ehash_sender {
+                        ehash_sender
+                            .send(data)
+                            .await
+                            .map_err(|e| {
+                                error!(
+                                    ?e,
+                                    "Failed to send RegisterChannelPubkey to channel manager"
+                                );
+                                JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                            })?;
+                    } else {
+                        warn!(
+                            downstream_id = self.downstream_id,
+                            "Received RegisterChannelPubkey but ehash sender not configured"
+                        );
+                    }
+                } else {
+                    error!("Expected RegisterChannelPubkey but got different ehash message");
+                    return Err(JDCError::disconnect(
+                        JDCErrorKind::UnexpectedMessage(ehash_sv2::EHASH_EXTENSION_TYPE, msg_type),
+                        self.downstream_id,
+                    ));
+                }
+            }
+            _ => {
+                warn!(
+                    downstream_id = self.downstream_id,
+                    msg_type, "Received unknown ehash message type"
+                );
+                // Don't disconnect for unknown messages - just ignore them
+            }
+        }
+
         Ok(())
     }
 }

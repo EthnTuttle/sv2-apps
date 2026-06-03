@@ -1783,7 +1783,7 @@ impl ChannelManager {
                             Err(e) => {
                                 error!(?e, "Failed to create ExtendedChannel");
                                 return match e {
-                                    ExtendedChannelError::InvalidNominalHashrate => Ok(vec![(
+                                    ExtendedChannelError::OpenChannelInvalidNominalHashrate(_) => Ok(vec![(
                                         downstream_id,
                                         build_error("invalid-nominal-hashrate"),
                                     )

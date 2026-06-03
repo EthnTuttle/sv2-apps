@@ -1,8 +1,8 @@
-use std::sync::atomic::Ordering;
+use std::{convert::TryFrom, sync::atomic::Ordering};
 
 use stratum_apps::stratum_core::{
     binary_sv2::Str0255,
-    bitcoin::{consensus::Decodable, hashes::Hash, Amount, Target, TxOut},
+    bitcoin::Target,
     channels_sv2::{
         server::{
             error::{ExtendedChannelError, StandardChannelError},
@@ -21,7 +21,9 @@ use stratum_apps::stratum_core::{
     parsers_sv2::{Mining, TemplateDistribution, Tlv, TlvField},
     template_distribution_sv2::SubmitSolution,
 };
-use tracing::{debug, error, info};
+use tracing::{error, info};
+
+use jd_server_sv2::job_declarator::SetCustomMiningJobResponse;
 
 use crate::{
     channel_manager::{ChannelManager, RouteMessageTo, CLIENT_SEARCH_SPACE_BYTES},
@@ -208,7 +210,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                 let template_id = last_future_template.template_id;
 
                 // create a future standard job based on the last future template
-                standard_channel.on_new_template(last_future_template, coinbase_outputs).map_err(PoolError::shutdown)?;
+                standard_channel.on_new_template(last_future_template, coinbase_outputs.clone()).map_err(PoolError::shutdown)?;
                 let future_standard_job_id = standard_channel
                     .get_future_job_id_from_template_id(template_id)
                     .expect("future job id must exist");
@@ -469,16 +471,14 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             // future extended job
                             // and the SetNewPrevHash message
                         } else {
-                            let pool_coinbase_output = TxOut {
-                                value: Amount::from_sat(
-                                    last_future_template.coinbase_tx_value_remaining,
-                                ),
-                                script_pubkey: self.coinbase_reward_script.script_pubkey(),
-                            };
+                            let coinbase_outputs = payout_mode.coinbase_outputs(
+                                last_future_template.coinbase_tx_value_remaining,
+                                &self.coinbase_reward_script,
+                            );
 
                             extended_channel.on_new_template(
                                 last_future_template.clone(),
-                                vec![pool_coinbase_output],
+                                coinbase_outputs,
                             ).map_err(PoolError::shutdown)?;
 
                             let future_extended_job_id = extended_channel
@@ -564,13 +564,6 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
-        // Capture developer_mode before entering the closure
-        let developer_mode = self.is_developer_mode();
-        if developer_mode {
-            self.log_developer_mode_warning();
-            debug!("Developer mode: skipping PoW validation for standard share");
-        }
-
         let messages = self.channel_manager_data.super_safe_lock(|channel_manager_data| {
             let channel_id = msg.channel_id;
 
@@ -597,12 +590,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     return Ok(vec![(downstream_id, Mining::CloseChannel(create_close_channel_msg(channel_id, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID))).into()]);
                 };
 
-                // In developer mode, skip PoW validation and treat share as valid
-                let res = if developer_mode {
-                    Ok(ShareValidationResult::Valid(Hash::all_zeros()))
-                } else {
-                    standard_channel.validate_share(msg.clone())
-                };
+                let res = standard_channel.validate_share(msg.clone());
                 vardiff.increment_shares_since_last_update();
 
 
@@ -755,13 +743,6 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
-        // Capture developer_mode before entering the closure
-        let developer_mode = self.is_developer_mode();
-        if developer_mode {
-            self.log_developer_mode_warning();
-            debug!("Developer mode: skipping PoW validation for extended share");
-        }
-
         // Extract user_identity from TLV fields if the extension is negotiated
         let negotiated_extensions = self.get_negotiated_extensions_with_client(client_id);
         let user_identity = if negotiated_extensions
@@ -809,12 +790,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     return Ok(vec![(downstream_id, Mining::CloseChannel(create_close_channel_msg(channel_id, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID))).into()]);
                 };
 
-                // In developer mode, skip PoW validation and treat share as valid
-                let res = if developer_mode {
-                    Ok(ShareValidationResult::Valid(Hash::all_zeros()))
-                } else {
-                    extended_channel.validate_share(msg.clone())
-                };
+                let res = extended_channel.validate_share(msg.clone());
                 vardiff.increment_shares_since_last_update();
 
                 match res {
@@ -1150,30 +1126,31 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
             return Ok(());
         };
 
+        let msg_static = msg.clone().into_static();
+
+        // Step 1: Validate the custom job via JDS (token + job validation).
+        let jds_response = job_declarator
+            .handle_set_custom_mining_job(msg_static.clone(), _tlv_fields)
+            .await
+            .map_err(|e| PoolError::shutdown(PoolErrorKind::Jds(e.into())))?;
+
+        if let SetCustomMiningJobResponse::Error(jds_err) = jds_response {
+            let message: RouteMessageTo = (
+                downstream_id,
+                Mining::SetCustomMiningJobError(jds_err.into_static()),
+            )
+                .into();
+            message
+                .forward(&self.channel_manager_io)
+                .await
+                .map_err(|e| PoolError::disconnect(e, downstream_id))?;
+            return Ok(());
+        }
+
+        // Step 2: JDS validated successfully — commit the job to the extended channel.
         let message: RouteMessageTo =
             self.channel_manager_data
                 .super_safe_lock(|channel_manager_data| {
-                    // check that the script_pubkey from self.coinbase_reward_script
-                    // is present in the custom job coinbase outputs
-                    let missing_script = !custom_job_coinbase_outputs.iter().any(|pool_output| {
-                        *pool_output.script_pubkey == *self.coinbase_reward_script.script_pubkey()
-                    });
-
-                    if missing_script {
-                        error!("SetCustomMiningJobError: pool-payout-script-missing");
-
-                        let error = SetCustomMiningJobError {
-                            request_id: msg.request_id,
-                            channel_id: msg.channel_id,
-                            error_code: "pool-payout-script-missing"
-                                .to_string()
-                                .try_into()
-                                .expect("error code must be valid string"),
-                        };
-
-                        return Ok((downstream_id, Mining::SetCustomMiningJobError(error)).into());
-                    }
-
                     let Some(downstream) = channel_manager_data.downstream.get_mut(&downstream_id)
                     else {
                         return Err(PoolError::disconnect(
@@ -1185,8 +1162,9 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     downstream
                         .downstream_data
                         .super_safe_lock(|downstream_data| {
-                            let Some(extended_channel) =
-                                downstream_data.extended_channels.get_mut(&msg.channel_id)
+                            let Some(extended_channel) = downstream_data
+                                .extended_channels
+                                .get_mut(&msg_static.channel_id)
                             else {
                                 error!("SetCustomMiningJobError: invalid-channel-id");
                                 let error = SetCustomMiningJobError {
@@ -1202,14 +1180,13 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                                 );
                             };
 
-                            // TOOD: Send a CustomMiningJobError and not disconnect.
                             let job_id = extended_channel
-                                .on_set_custom_mining_job(msg.clone().into_static())
+                                .on_set_custom_mining_job(msg_static.clone())
                                 .map_err(|error| PoolError::disconnect(error, downstream_id))?;
 
                             let success = SetCustomMiningJobSuccess {
-                                channel_id: msg.channel_id,
-                                request_id: msg.request_id,
+                                channel_id: msg_static.channel_id,
+                                request_id: msg_static.request_id,
                                 job_id,
                             };
                             Ok((downstream_id, Mining::SetCustomMiningJobSuccess(success)).into())

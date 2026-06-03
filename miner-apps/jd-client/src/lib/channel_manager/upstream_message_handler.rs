@@ -633,7 +633,7 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     let mut msgs: Vec<RouteMessageTo> = Vec::new();
 
                     let requires_standard_jobs = dd.require_std_job;
-                    let empty_group_channel = dd.group_channel.get_channel_ids().is_empty();
+                    let empty_group_channel = dd.group_channel.is_empty();
 
                     // Forward NewExtendedMiningJob to group channel (non-standard-job downstreams)
                     if !requires_standard_jobs && !empty_group_channel {
@@ -733,7 +733,7 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     let mut msgs: Vec<RouteMessageTo> = Vec::new();
 
                     let requires_standard_jobs = dd.require_std_job;
-                    let empty_group_channel = dd.group_channel.get_channel_ids().is_empty();
+                    let empty_group_channel = dd.group_channel.is_empty();
 
                     // Forward SetNewPrevHash to group channel (non-standard-job downstreams)
                     if !requires_standard_jobs && !empty_group_channel {

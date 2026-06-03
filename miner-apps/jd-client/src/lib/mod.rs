@@ -13,7 +13,10 @@ use async_channel::{unbounded, Receiver, Sender};
 use stratum_apps::{
     bitcoin_core_sv2::common::template_distribution_protocol::CancellationToken,
     fallback_coordinator::FallbackCoordinator,
-    stratum_core::{bitcoin::consensus::Encodable, parsers_sv2::JobDeclaration},
+    stratum_core::{
+        bitcoin::{consensus::Encodable, Amount, TxOut},
+        parsers_sv2::JobDeclaration,
+    },
     task_manager::TaskManager,
     tp_type::TemplateProviderType,
     utils::types::{Sv2Frame, GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS},
@@ -75,17 +78,7 @@ impl JobDeclaratorClient {
     pub async fn start(&self) {
         info!("Job declarator client starting... setting up subsystems");
 
-        let miner_coinbase_outputs = vec![self.config.get_txout()];
-        let mut encoded_outputs = vec![];
         let mode = JDMode::new(self.config.mode);
-
-        if let Err(e) = miner_coinbase_outputs.consensus_encode(&mut encoded_outputs) {
-            error!(error = ?e, "Invalid coinbase output in config");
-            self.cancellation_token.cancel();
-            self.shutdown_notify.notify_waiters();
-            self.is_alive.store(false, Ordering::Relaxed);
-            return;
-        }
 
         let mut fallback_coordinator = FallbackCoordinator::new();
         let task_manager = Arc::new(TaskManager::new());
@@ -106,7 +99,73 @@ impl JobDeclaratorClient {
 
         debug!("Channels initialized.");
 
-        let ehash_report_sender = ehash_mint::ShareReportSender::Inactive;
+        // Initialize ehash-mint client if configured. The mint task starts first so we can
+        // receive the coinbase script via MintConnectionSetup before building miner_coinbase_outputs.
+        let (ehash_report_sender, mint_coinbase_script) =
+            if let Some((ehash_client, ehash_receiver)) =
+                ehash_mint::EhashMintClient::new(self.config.ehash_mint())
+            {
+                info!("ehash-mint integration enabled");
+                let sender = ehash_client.report_sender();
+
+                let cancellation_token_ehash = self.cancellation_token.clone();
+                let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+                task_manager.spawn(async move {
+                    cancellation_token_ehash.cancelled().await;
+                    let _ = shutdown_tx.send(());
+                });
+
+                let script_rx = ehash_mint::start_mint_task(
+                    self.config.ehash_mint().clone(),
+                    ehash_receiver,
+                    shutdown_rx,
+                );
+
+                let coinbase_script = match tokio::time::timeout(
+                    Duration::from_secs(60),
+                    script_rx,
+                )
+                .await
+                {
+                    Ok(Ok(script)) => script,
+                    Ok(Err(e)) => {
+                        error!(error = ?e, "ehash-mint task exited before sending coinbase script");
+                        self.cancellation_token.cancel();
+                        self.shutdown_notify.notify_waiters();
+                        self.is_alive.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    Err(_) => {
+                        error!("Timed out waiting for MintConnectionSetup coinbase script (60s)");
+                        self.cancellation_token.cancel();
+                        self.shutdown_notify.notify_waiters();
+                        self.is_alive.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                };
+
+                (sender, Some(coinbase_script))
+            } else {
+                (ehash_mint::ShareReportSender::Inactive, None)
+            };
+
+        // Build coinbase outputs: use mint-provided script when available, else config.
+        let miner_coinbase_outputs = if let Some(script) = mint_coinbase_script {
+            vec![TxOut {
+                value: Amount::ZERO,
+                script_pubkey: script,
+            }]
+        } else {
+            vec![self.config.get_txout()]
+        };
+        let mut encoded_outputs = vec![];
+        if let Err(e) = miner_coinbase_outputs.consensus_encode(&mut encoded_outputs) {
+            error!(error = ?e, "Invalid coinbase output in config");
+            self.cancellation_token.cancel();
+            self.shutdown_notify.notify_waiters();
+            self.is_alive.store(false, Ordering::Relaxed);
+            return;
+        }
 
         let channel_manager = match ChannelManager::new(
             self.config.clone(),
@@ -264,7 +323,7 @@ impl JobDeclaratorClient {
                 jds_port: u.jds_port,
                 authority_pubkey: u.authority_pubkey,
                 tried_or_flagged: false,
-                user_identity: u.user_identity.clone(),
+                user_identity: u.user_identity.clone().unwrap_or_default(),
             })
             .collect();
 
@@ -317,7 +376,7 @@ impl JobDeclaratorClient {
                         use stratum_apps::utils::types::Sv2Frame;
 
                         let open_channel = OpenExtendedMiningChannel {
-                            user_identity: self.config.user_identity().to_string().try_into().unwrap(),
+                            user_identity: self.config.jdc_signature().to_string().try_into().unwrap(),
                             request_id: 1,
                             nominal_hash_rate: 1_000_000.0,
                             max_target: [0xff_u8; 32].into(),

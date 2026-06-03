@@ -1,8 +1,8 @@
-use std::sync::atomic::Ordering;
+use std::{convert::TryFrom, sync::atomic::Ordering};
 
 use stratum_apps::stratum_core::{
     binary_sv2::Str0255,
-    bitcoin::{consensus::Decodable, hashes::Hash, Amount, Target, TxOut},
+    bitcoin::Target,
     channels_sv2::{
         server::{
             error::{ExtendedChannelError, StandardChannelError},
@@ -20,7 +20,9 @@ use stratum_apps::stratum_core::{
     parsers_sv2::{Mining, TemplateDistribution, Tlv, TlvField},
     template_distribution_sv2::SubmitSolution,
 };
-use tracing::{debug, error, info};
+use tracing::{error, info};
+
+use jd_server_sv2::job_declarator::SetCustomMiningJobResponse;
 
 use crate::{
     channel_manager::{ChannelManager, RouteMessageTo, CLIENT_SEARCH_SPACE_BYTES},
@@ -861,13 +863,6 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
-        // Capture developer_mode before entering the closure
-        let developer_mode = self.is_developer_mode();
-        if developer_mode {
-            self.log_developer_mode_warning();
-            debug!("Developer mode: skipping PoW validation for extended share");
-        }
-
         // Extract user_identity from TLV fields if the extension is negotiated
         let negotiated_extensions = self.get_negotiated_extensions_with_client(client_id);
         let user_identity = if negotiated_extensions
@@ -1283,6 +1278,28 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
             return Ok(());
         };
 
+        let msg_static = msg.clone().into_static();
+
+        // Step 1: Validate the custom job via JDS (token + job validation).
+        let jds_response = job_declarator
+            .handle_set_custom_mining_job(msg_static.clone(), _tlv_fields)
+            .await
+            .map_err(|e| PoolError::shutdown(PoolErrorKind::Jds(e.into())))?;
+
+        if let SetCustomMiningJobResponse::Error(jds_err) = jds_response {
+            let message: RouteMessageTo = (
+                downstream_id,
+                Mining::SetCustomMiningJobError(jds_err.into_static()),
+            )
+                .into();
+            message
+                .forward(&self.channel_manager_io)
+                .await
+                .map_err(|e| PoolError::disconnect(e, downstream_id))?;
+            return Ok(());
+        }
+
+        // Step 2: JDS validated successfully — commit the job to the extended channel.
         let message: RouteMessageTo =
             self.with_registered_downstream(downstream_id, |downstream| {
                 match downstream.extended_channels.with_mut(

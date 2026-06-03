@@ -343,10 +343,8 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
         _ = self.allocate_tokens(1).await;
 
         let Some(template_message) = template_message else {
-            error!("Template not found, template id: {}", msg.template_id);
-            return Err(JDCError::log(JDCErrorKind::TemplateNotFound(
-                msg.template_id,
-            )));
+            warn!("Template {} superseded before tx data arrived, skipping", msg.template_id);
+            return Ok(());
         };
 
         let mining_token = token.mining_job_token.clone();

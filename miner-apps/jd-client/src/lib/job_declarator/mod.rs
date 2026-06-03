@@ -133,12 +133,14 @@ impl JobDeclarator {
         mode: JDMode,
         task_manager: Arc<TaskManager>,
     ) -> JDCResult<Self, error::JobDeclarator> {
-        let addr = resolve_host(&upstream_entry.jds_host, upstream_entry.jds_port)
+        let jds_host = upstream_entry.jds_host.as_deref().unwrap_or("127.0.0.1");
+        let jds_port = upstream_entry.jds_port.unwrap_or(34264);
+        let addr = resolve_host(jds_host, jds_port)
             .await
             .map_err(|e| {
                 error!(
                     "Failed to resolve JDS address {}:{}: {e}",
-                    upstream_entry.jds_host, upstream_entry.jds_port
+                    jds_host, jds_port
                 );
                 JDCError::fallback(JDCErrorKind::NetworkHelpersError(e.into()))
             })?;

@@ -14,7 +14,9 @@ use tracing::{error, info, warn};
 
 use crate::{
     channel_manager::{downstream_message_handler::RouteMessageTo, ChannelManager, DeclaredJob},
+    ehash_mint::ChainTipUpdateData,
     error::{self, JDCError, JDCErrorKind},
+    jd_mode::{get_jd_mode, JdMode},
 };
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -100,11 +102,22 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
 
                     let group_channel_job = match msg.future_template {
                         true => {
-                            let future_job_id = data.group_channel.get_future_job_id_from_template_id(msg.template_id).expect("future job id must exist");
-                            data.group_channel.get_future_job(future_job_id).expect("future job must exist")
+                            let Some(future_job_id) = data.group_channel.get_future_job_id_from_template_id(msg.template_id) else {
+                                tracing::warn!("NewTemplate: no future job id for template_id={}; skipping downstream propagation", msg.template_id);
+                                return Ok::<Vec<RouteMessageTo>, Self::Error>(Vec::new());
+                            };
+                            let Some(job) = data.group_channel.get_future_job(future_job_id) else {
+                                tracing::warn!("NewTemplate: future job {} not found for template_id={}; skipping", future_job_id, msg.template_id);
+                                return Ok::<Vec<RouteMessageTo>, Self::Error>(Vec::new());
+                            };
+                            job
                         }
                         false => {
-                            data.group_channel.get_active_job().expect("active job must exist")
+                            let Some(job) = data.group_channel.get_active_job() else {
+                                tracing::warn!("NewTemplate (non-future): no active job for template_id={}; skipping downstream propagation", msg.template_id);
+                                return Ok::<Vec<RouteMessageTo>, Self::Error>(Vec::new());
+                            };
+                            job
                         }
                     };
 
@@ -454,6 +467,23 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
 
         let (messages, token_consumed) = self.channel_manager_data.super_safe_lock(|channel_manager_data| {
             channel_manager_data.last_new_prev_hash = Some(msg.clone().into_static());
+            
+            // Send chain tip update to ehash-mint in solo mining mode
+            // This enables confirmation counting and orphan detection
+            if get_jd_mode() == JdMode::SoloMining {
+                let prev_hash_bytes: [u8; 32] = msg.prev_hash.inner_as_ref()
+                    .try_into()
+                    .expect("prev_hash should be 32 bytes");
+                
+                let update = ChainTipUpdateData {
+                    prev_hash: prev_hash_bytes,
+                    height: channel_manager_data.estimated_block_height,
+                };
+                
+                channel_manager_data.ehash_report_sender.try_send_chain_tip(update);
+                channel_manager_data.estimated_block_height += 1;
+            }
+            
             channel_manager_data.last_declare_job_store.iter_mut().for_each(|(_k, v)| {
                 if v.template.future_template && v.template.template_id == msg.template_id {
                     v.prev_hash = Some(msg.clone().into_static());
@@ -526,7 +556,18 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
                     if !requires_standard_jobs && !empty_group_channel {
                         let group_channel_id = data.group_channel.get_group_channel_id();
 
-                        let activated_group_job_id = data.group_channel.get_active_job().expect("active job must exist").get_job_id();
+                        // on_set_new_prev_hash returns Ok even when no future job matches the
+                        // template_id (because *some* future jobs exist). Guard here to avoid
+                        // poisoning the mutex via an `.expect()` panic.
+                        let Some(active_job) = data.group_channel.get_active_job() else {
+                            tracing::warn!(
+                                "SetNewPrevHash(template_id={}): no active job after on_set_new_prev_hash \
+                                 (template may not have arrived yet); skipping downstream propagation",
+                                msg.template_id
+                            );
+                            return Ok::<Vec<RouteMessageTo>, Self::Error>(messages);
+                        };
+                        let activated_group_job_id = active_job.get_job_id();
 
                         // Update job ID to template ID mapping for all channels using the group channel
                         // This is critical when a future template becomes active
@@ -559,15 +600,29 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
 
                     for (channel_id, standard_channel) in data.standard_channels.iter_mut() {
                         // call on_set_new_prev_hash on the standard channel to update the channel state
-                        standard_channel.on_set_new_prev_hash(msg.clone().into_static()).map_err(|e| {
-                            tracing::error!("Error while adding new prev hash to standard channel: {channel_id:?} {e:?}");
-                            JDCError::fallback(e)
-                        })?;
+                        if let Err(e) = standard_channel.on_set_new_prev_hash(msg.clone().into_static()) {
+                            tracing::warn!(
+                                "SetNewPrevHash(template_id={}): standard channel {:?} \
+                                 has no matching future job ({:?}); skipping",
+                                msg.template_id, channel_id, e
+                            );
+                            continue;
+                        }
 
                         // did SetupConnection have the REQUIRES_STANDARD_JOBS flags set?
                         // if yes, we need to send the SetNewPrevHashMp to the standard channel
                         if data.require_std_job {
-                            let activated_standard_job_id = standard_channel.get_active_job().expect("active job must exist").get_job_id();
+                            let activated_standard_job_id = match standard_channel.get_active_job() {
+                                Some(job) => job.get_job_id(),
+                                None => {
+                                    tracing::warn!(
+                                        "SetNewPrevHash(template_id={}): no active job for standard \
+                                         channel {:?}; skipping",
+                                        msg.template_id, channel_id
+                                    );
+                                    continue;
+                                }
+                            };
 
                             // Update job ID to template ID mapping for this standard channel
                             // This is critical when a future template becomes active
@@ -592,10 +647,18 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
                     // loop over every extended channel, and call on_set_new_prev_hash on each extended channel to update the channel state
                     // we're already sending the SetNewPrevHash message to the group channel
                     for (channel_id, extended_channel) in data.extended_channels.iter_mut() {
-                        extended_channel.on_set_new_prev_hash(msg.clone().into_static()).map_err(|e| {
-                            tracing::error!("Error while adding new prev hash to extended channel: {channel_id:?} {e:?}");
-                            JDCError::fallback(e)
-                        })?;
+                        if let Err(e) = extended_channel.on_set_new_prev_hash(msg.clone().into_static()) {
+                            // TemplateIdNotFound is expected after an orphan: the extended channel
+                            // has a future job from the pre-orphan template that doesn't match the
+                            // new chain tip. The channel will be properly updated when the next
+                            // NewTemplate arrives (via on_group_channel_job) and the matching
+                            // SetNewPrevHash activates it.
+                            tracing::warn!(
+                                "SetNewPrevHash(template_id={}): extended channel {:?} \
+                                 has no matching future job ({:?}); will be updated by next template",
+                                msg.template_id, channel_id, e
+                            );
+                        }
                     }
 
                     Ok::<Vec<RouteMessageTo>, Self::Error>(messages)

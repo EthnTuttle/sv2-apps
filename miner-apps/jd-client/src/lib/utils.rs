@@ -53,26 +53,34 @@ pub struct UpstreamEntry {
     /// Pool host — can be an IP address or a hostname.
     pub pool_host: String,
     pub pool_port: u16,
-    /// JDS host — can be an IP address or a hostname.
-    pub jds_host: String,
-    pub jds_port: u16,
+    /// JDS host — can be an IP address or a hostname (optional in PoolMining mode).
+    pub jds_host: Option<String>,
+    pub jds_port: Option<u16>,
     pub authority_pubkey: Secp256k1PublicKey,
     pub tried_or_flagged: bool,
     pub user_identity: String,
 }
 
 /// Constructs a `SetupConnection` message for the mining protocol.
+///
+/// When `pool_mining_mode` is true, only REQUIRES_VERSION_ROLLING is set (flags = 0b100).
+/// When false, both REQUIRES_WORK_SELECTION and REQUIRES_VERSION_ROLLING are set (flags = 0b110).
 pub fn get_setup_connection_message(
     min_version: u16,
     max_version: u16,
     address: &SocketAddr,
+    pool_mining_mode: bool,
 ) -> Result<SetupConnection<'static>, JDCErrorKind> {
     let endpoint_host = address.ip().to_string().into_bytes().try_into()?;
     let vendor = String::new().try_into()?;
     let hardware_version = String::new().try_into()?;
     let firmware = String::new().try_into()?;
     let device_id = String::new().try_into()?;
-    let flags = 0b0000_0000_0000_0000_0000_0000_0000_0110;
+    let flags = if pool_mining_mode {
+        0b0000_0000_0000_0000_0000_0000_0000_0100
+    } else {
+        0b0000_0000_0000_0000_0000_0000_0000_0110
+    };
     Ok(SetupConnection {
         protocol: Protocol::MiningProtocol,
         min_version,

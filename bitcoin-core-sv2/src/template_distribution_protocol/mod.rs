@@ -97,6 +97,11 @@ pub struct BitcoinCoreSv2TDP {
     outgoing_messages: Sender<TemplateDistribution<'static>>,
     global_cancellation_token: CancellationToken,
     template_ipc_client_cancellation_token: CancellationToken,
+    /// Cancelled at the start of handle_coinbase_output_constraints to abort any
+    /// in-flight process_stale_template_data tasks before they make IPC calls.
+    /// Concurrent IPC calls (stale destroy + active waitNext) crash Bitcoin Core's
+    /// mp::EventLoop, so we must prevent them during template client reinitialisation.
+    stale_cleanup_token: Rc<RefCell<CancellationToken>>,
     last_sent_template_instant: Option<Instant>,
     unix_socket_path: PathBuf,
 }
@@ -184,6 +189,7 @@ impl BitcoinCoreSv2TDP {
             incoming_messages,
             outgoing_messages,
             template_ipc_client_cancellation_token,
+            stale_cleanup_token: Rc::new(RefCell::new(CancellationToken::new())),
             last_sent_template_instant: None,
             unix_socket_path: bitcoin_core_unix_socket_path.to_path_buf(),
         })
@@ -647,9 +653,22 @@ impl BitcoinCoreSv2TDP {
     // we wait 10s in case there's any incoming RequestTransactionData referring to stale templates
     // immediately after the chain tip change
     async fn process_stale_template_data(&self, stale_template_ids: HashSet<u64>) {
+        // Snapshot the current cleanup token. If handle_coinbase_output_constraints fires
+        // before the 10s sleep expires, it cancels this token so the task bails out
+        // before making any IPC calls (concurrent IPC + waitNext crashes Bitcoin Core).
+        let cleanup_token = self.stale_cleanup_token.borrow().clone();
         let self_clone = self.clone();
         tokio::task::spawn_local(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            tokio::select! {
+                _ = cleanup_token.cancelled() => {
+                    tracing::debug!(
+                        "process_stale_template_data: cleanup cancelled during template reinit, \
+                         skipping IPC destroy calls (capabilities released via Drop)"
+                    );
+                    return;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+            }
 
             // update the stale template ids
             {

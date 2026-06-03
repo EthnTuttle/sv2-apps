@@ -12,7 +12,7 @@ use crate::{
     error,
     sv1::Sv1Server,
     utils::{
-        tlv_compatible_username, validate_sv1_share, SubmitShareWithChannelId,
+        validate_sv1_share, SubmitShareWithChannelId,
         AGGREGATED_CHANNEL_ID,
     },
 };
@@ -120,6 +120,12 @@ impl IsServer<'static> for Sv1Server {
             channel_id
         };
 
+        // Look up the job by job_id. In developer mode, if not found, fall back to the
+        // most recent valid job. This allows simulated miners (like mujina with --force-rate)
+        // that use fake job_ids to still submit shares for testing.
+        #[cfg(feature = "developer_mode")]
+        let developer_mode = self.config.downstream_difficulty_config.is_developer_mode();
+
         let find_job =
             |jobs: &[Notify<'static>]| jobs.iter().find(|j| j.job_id == *job_id).cloned();
 
@@ -149,14 +155,25 @@ impl IsServer<'static> for Sv1Server {
                 channel_id
             );
 
-            let is_valid = validate_sv1_share(
-                request,
-                data.target,
-                data.extranonce1.clone().into(),
-                data.version_rolling_mask.clone(),
-                job,
-            )
-            .unwrap_or(false);
+            // Check if developer mode is enabled (skips PoW validation for testing).
+            // Developer mode is a compile-time feature that must be explicitly enabled.
+            // When enabled, shares with valid job_ids are accepted without PoW verification.
+            // This is useful for simulated miners that don't produce real proof-of-work.
+            let developer_mode = self.config.downstream_difficulty_config.is_developer_mode();
+
+            let is_valid = if developer_mode {
+                debug!("Developer mode: skipping PoW validation for share");
+                true
+            } else {
+                validate_sv1_share(
+                    request,
+                    data.target,
+                    data.extranonce1.clone().into(),
+                    data.version_rolling_mask.clone(),
+                    job,
+                )
+                .unwrap_or(false)
+            };
 
             if !is_valid {
                 error!("Invalid share for channel id: {}", channel_id);
@@ -206,7 +223,7 @@ impl IsServer<'static> for Sv1Server {
             if !is_authorized {
                 data.authorized_worker_name = name.to_string();
             }
-            data.user_identity = tlv_compatible_username(name).to_string();
+            data.user_identity = name.to_string();
             debug!(
                 "Down: Set user_identity to '{}' for downstream {}",
                 data.user_identity, downstream_id

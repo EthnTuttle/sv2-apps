@@ -1226,34 +1226,6 @@ checksum = "3011d1213f159867b13cfd6ac92d2cd5f1345762c63be3554e84092d85a50bbd"
 
 [[package]]
 name = "hotpath"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3554f9fc054c95f68e9f31196ca3aa77c6ce299f2e5877788e68168d01b7cfab"
-dependencies = [
- "arc-swap",
- "base64 0.22.1",
- "cfg-if",
- "clap",
- "colored",
- "crossbeam-channel",
- "eyre",
- "futures-util",
- "hdrhistogram",
- "hotpath-macros 0.9.3",
- "libc",
- "mach2",
- "pin-project-lite",
- "prettytable-rs",
- "quanta",
- "regex",
- "serde",
- "serde_json",
- "tiny_http",
- "tokio",
-]
-
-[[package]]
-name = "hotpath"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7d9982fcb4356a5260502f0e646411ec1feb2962cc98c230777104a8d1c5ed3"
@@ -1266,7 +1238,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "hdrhistogram",
- "hotpath-macros 0.14.1",
+ "hotpath-macros",
  "libc",
  "mach2",
  "pin-project-lite",
@@ -1277,17 +1249,6 @@ dependencies = [
  "serde_json",
  "tiny_http",
  "tokio",
-]
-
-[[package]]
-name = "hotpath-macros"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e8cf5fa828dd9b99de52bb85f9027c0d5205971cb3c45842b4bf6d7c7f6c679"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
 ]
 
 [[package]]
@@ -1562,7 +1523,7 @@ dependencies = [
  "async-trait",
  "bitcoin_core_sv2",
  "dashmap",
- "hotpath 0.14.1",
+ "hotpath",
  "serde",
  "stratum-apps",
  "tokio",

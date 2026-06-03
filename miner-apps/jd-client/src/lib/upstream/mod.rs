@@ -33,6 +33,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
     io_task::spawn_io_tasks,
+    jd_mode::{get_jd_mode, JdMode},
     utils::{get_setup_connection_message, UpstreamEntry},
 };
 
@@ -212,8 +213,9 @@ impl Upstream {
         max_version: u16,
     ) -> JDCResult<(), error::Upstream> {
         info!("Upstream: initiating SV2 handshake...");
+        let pool_mining_mode = get_jd_mode() == JdMode::PoolMining;
         let setup_connection =
-            get_setup_connection_message(min_version, max_version, &self.address)
+            get_setup_connection_message(min_version, max_version, &self.address, pool_mining_mode)
                 .map_err(JDCError::shutdown)?;
         debug!(?setup_connection, "Prepared `SetupConnection` message");
         let sv2_frame: Sv2Frame = Message::Common(setup_connection.into())

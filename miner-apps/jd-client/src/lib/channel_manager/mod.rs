@@ -2,9 +2,10 @@ use std::{
     collections::{BinaryHeap, HashMap, VecDeque},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_channel::{unbounded, Receiver, Sender};
@@ -41,7 +42,10 @@ use stratum_apps::{
         job_declaration_sv2::{
             AllocateMiningJobToken, AllocateMiningJobTokenSuccess, DeclareMiningJob,
         },
-        mining_sv2::{OpenExtendedMiningChannel, SetCustomMiningJob, SetTarget, UpdateChannel},
+        mining_sv2::{
+            NewExtendedMiningJob, OpenExtendedMiningChannel, SetCustomMiningJob,
+            SetNewPrevHash as SetNewPrevHashMp, SetTarget, UpdateChannel,
+        },
         parsers_sv2::{AnyMessage, JobDeclaration, Mining, TemplateDistribution, Tlv},
         template_distribution_sv2::{NewTemplate, SetNewPrevHash as SetNewPrevHashTdp},
     },
@@ -61,8 +65,11 @@ use crate::{
     channel_manager::downstream_message_handler::RouteMessageTo,
     config::JobDeclaratorClientConfig,
     downstream::Downstream,
+    ehash_mint::{
+        EhashPubkeyStore, PendingChannelShares, RegisterChannelPubkeyData, ShareReportSender,
+    },
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
-    jd_mode::JDMode,
+    jd_mode::{get_jd_mode, JdMode, JDMode},
     utils::{
         AtomicUpstreamState, DownstreamChannelJobId, DownstreamMessage, PendingChannelRequest,
         SharesOrderedByDiff, UpstreamState,
@@ -195,6 +202,23 @@ pub struct ChannelManagerData {
     required_extensions: Vec<u16>,
     /// Cached shares waiting for `SetCustomMiningJob.Success` to be propagated upstream
     cached_shares: HashMap<TemplateId, BinaryHeap<SharesOrderedByDiff>>,
+    /// Stores the mapping of (downstream_id, channel_id) → EhashPubkey for ehash minting
+    pub ehash_pubkey_store: EhashPubkeyStore,
+    /// Sender for share reports to ehash-mint (no-op if ehash-mint not configured)
+    pub ehash_report_sender: ShareReportSender,
+    /// Buffered shares for channels awaiting hpub registration via RegisterChannelPubkey.
+    /// Key is (downstream_id, channel_id).
+    pub pending_ehash_shares: HashMap<(usize, u32), PendingChannelShares>,
+    /// Timeout in seconds for receiving RegisterChannelPubkey after channel open.
+    /// If exceeded, the downstream is disconnected.
+    pub ehash_pubkey_timeout_secs: u64,
+    /// Current estimated block height (incremented on each SetNewPrevHash).
+    /// This is an estimate - the actual height is not included in Sv2 messages.
+    pub estimated_block_height: u64,
+    /// Cached last job from upstream pool (PoolMining mode).
+    pub last_pool_job: Option<NewExtendedMiningJob<'static>>,
+    /// Cached last prevhash from upstream pool (PoolMining mode).
+    pub last_pool_prev_hash: Option<SetNewPrevHashMp<'static>>,
 }
 
 impl ChannelManagerData {
@@ -227,6 +251,17 @@ impl ChannelManagerData {
         self.pool_tag_string = None;
 
         self.coinbase_outputs = coinbase_outputs;
+
+        // Clear ehash pubkey store on reset (channels are being reset)
+        self.ehash_pubkey_store = EhashPubkeyStore::new();
+        // Clear pending ehash shares on reset
+        self.pending_ehash_shares.clear();
+        // Note: ehash_report_sender is preserved - connection to mint stays open
+        // Note: ehash_pubkey_timeout_secs is preserved - it's configuration
+
+        // Clear cached pool jobs on reset
+        self.last_pool_job = None;
+        self.last_pool_prev_hash = None;
     }
 }
 
@@ -266,6 +301,10 @@ pub struct ChannelManagerIo {
     tp_receiver: Receiver<TemplateDistribution<'static>>,
     downstream_sender: Arc<Mutex<HashMap<DownstreamId, Sender<DownstreamMessage>>>>,
     downstream_receiver: Receiver<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
+    /// Sender for ehash extension messages to downstreams (cloned per downstream).
+    pub ehash_sender: Sender<RegisterChannelPubkeyData>,
+    /// Receiver for ehash extension messages from downstreams.
+    ehash_receiver: Receiver<RegisterChannelPubkeyData>,
 }
 
 impl ChannelManagerIo {
@@ -285,6 +324,8 @@ impl ChannelManagerIo {
             }
             downstreams.clear();
         });
+        self.ehash_sender.close();
+        self.ehash_receiver.close_and_drain();
     }
 }
 
@@ -307,6 +348,12 @@ pub struct ChannelManager {
     /// 4. SoloMining: No upstream is available; the JDC operates in solo mining mode. case.
     pub upstream_state: AtomicUpstreamState,
     pub mode: JDMode,
+    /// Whether developer mode is enabled (skips share PoW validation).
+    developer_mode: bool,
+    /// Last time a developer mode warning was logged (Unix timestamp in seconds).
+    developer_mode_last_warning: Arc<AtomicU64>,
+    /// Interval in minutes between developer mode warnings.
+    developer_mode_warning_interval_mins: u64,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -370,6 +417,41 @@ impl ChannelManager {
         }
     }
 
+    /// Logs a periodic warning when developer mode is active.
+    /// This method rate-limits warnings to once per configured interval.
+    pub fn log_developer_mode_warning(&self) {
+        if !self.developer_mode {
+            return;
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let last_warning = self.developer_mode_last_warning.load(Ordering::Relaxed);
+        let interval_secs = self.developer_mode_warning_interval_mins * 60;
+
+        if now >= last_warning + interval_secs {
+            if self
+                .developer_mode_last_warning
+                .compare_exchange(last_warning, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                warn!(
+                    "DEVELOPER MODE ACTIVE - Share PoW validation is DISABLED. \
+                     This warning repeats every {} minutes.",
+                    self.developer_mode_warning_interval_mins
+                );
+            }
+        }
+    }
+
+    /// Returns whether developer mode is enabled.
+    pub fn is_developer_mode(&self) -> bool {
+        self.developer_mode
+    }
+
     /// Constructor method used to instantiate the Channel Manager
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -385,6 +467,7 @@ impl ChannelManager {
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
         mode: JDMode,
+        ehash_report_sender: ShareReportSender,
     ) -> JDCResult<Self, error::ChannelManager> {
         // Start with a solo-mining allocator (no upstream prefix). Once the
         // upstream channel is opened in `handle_open_extended_mining_channel_success`
@@ -416,7 +499,17 @@ impl ChannelManager {
             supported_extensions,
             required_extensions,
             cached_shares: HashMap::new(),
+            ehash_pubkey_store: EhashPubkeyStore::new(),
+            ehash_report_sender,
+            pending_ehash_shares: HashMap::new(),
+            ehash_pubkey_timeout_secs: config.ehash_pubkey_timeout_secs().unwrap_or(5),
+            estimated_block_height: 0,
+            last_pool_job: None,
+            last_pool_prev_hash: None,
         }));
+
+        // Create ehash channel for RegisterChannelPubkey messages from downstreams
+        let (ehash_sender, ehash_receiver) = unbounded();
 
         let channel_manager_io = ChannelManagerIo {
             upstream_sender,
@@ -427,7 +520,20 @@ impl ChannelManager {
             tp_receiver,
             downstream_sender: Arc::new(Mutex::new(HashMap::new())),
             downstream_receiver,
+            ehash_sender,
+            ehash_receiver,
         };
+
+        let developer_mode = config.is_developer_mode();
+        let developer_mode_warning_interval_mins = config.developer_mode_warning_interval_mins();
+
+        // Log startup warning if developer mode is enabled
+        if developer_mode {
+            warn!(
+                "DEVELOPER MODE ENABLED - Share PoW validation is DISABLED. \
+                 This is UNSAFE for production use. Shares will be accepted without proof-of-work verification."
+            );
+        }
 
         let channel_manager = ChannelManager {
             channel_manager_data,
@@ -440,6 +546,9 @@ impl ChannelManager {
                 .reserved_downstream_rollable_extranonce_size(),
             upstream_state: AtomicUpstreamState::new(UpstreamState::SoloMining),
             mode,
+            developer_mode,
+            developer_mode_last_warning: Arc::new(AtomicU64::new(0)),
+            developer_mode_warning_interval_mins,
         };
 
         Ok(channel_manager)
@@ -476,12 +585,8 @@ impl ChannelManager {
                                                                          * present
                                                                          * (solo mining mode) */
                     data.pool_tag_string.clone(),
-                    data.last_future_template
-                        .clone()
-                        .expect("No future template found after readiness check"),
-                    data.last_new_prev_hash
-                        .clone()
-                        .expect("No new prevhash found after readiness check"),
+                    data.last_future_template.clone(),
+                    data.last_new_prev_hash.clone(),
                 )
             });
         let miner_tag_string = self.miner_tag_string.clone();
@@ -497,6 +602,22 @@ impl ChannelManager {
                 error!(error = ?e, "Failed to create group channel");
                 return None;
             }
+        };
+
+        // In PoolMining mode, pool provides jobs directly — no template initialization needed.
+        // The downstream will receive NewExtendedMiningJob from the upstream handler.
+        if get_jd_mode() == JdMode::PoolMining {
+            return Some(group_channel);
+        }
+
+        // Template-based modes: initialize group channel with template + prevhash
+        let Some(last_future_template) = last_future_template else {
+            error!("No future template found after readiness check");
+            return None;
+        };
+        let Some(last_new_prev_hash) = last_new_prev_hash else {
+            error!("No new prevhash found after readiness check");
+            return None;
         };
 
         let coinbase_outputs = self
@@ -591,7 +712,7 @@ impl ChannelManager {
                         break;
                     }
                     _ = fallback_token.cancelled() => {
-                        info!("Downstream Server: received fallback signal");
+                        info!("Downstream Server: fallback triggered, releasing port");
                         break;
                     }
                     res = server.accept() => {
@@ -654,6 +775,7 @@ impl ChannelManager {
                                         task_manager_inner.clone(),
                                         supported_extensions_inner,
                                         required_extensions_inner,
+                                        None, // ehash_sender - TODO: wire up from ChannelManager
                                     );
 
                                     this.channel_manager_io.downstream_sender.super_safe_lock(|map| map.insert(downstream_id, channel_manager_sender_downstream));
@@ -681,6 +803,9 @@ impl ChannelManager {
                 }
             }
             info!("Downstream server: Unified loop break");
+            // Drop the TcpListener here (implicit via `server` going out of scope), then signal
+            // the fallback coordinator so trigger_fallback_and_wait() knows the port is free.
+            drop(server);
             fallback_handler.done();
         });
         Ok(())
@@ -804,6 +929,19 @@ impl ChannelManager {
                             }
                         }
                     }
+                    res = cm.handle_ehash_message() => {
+                        if let Err(e) = res {
+                            error!(error = ?e, "Error handling ehash message");
+                            if let LoopControl::Break = cm.handle_error_action(
+                                "ChannelManager::handle_ehash_message",
+                                &e,
+                                &cancellation_token,
+                                &fallback_token,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -813,6 +951,51 @@ impl ChannelManager {
             // signal fallback coordinator that this task has completed its cleanup
             fallback_handler.done();
         });
+    }
+
+    /// Handle RegisterChannelPubkey messages from downstreams.
+    ///
+    /// When a downstream (translator) sends a RegisterChannelPubkey message after
+    /// receiving mining.authorize, this handler:
+    /// 1. Stores the pubkey in ehash_pubkey_store
+    /// 2. Processes any buffered shares for that channel
+    async fn handle_ehash_message(&self) -> JDCResult<(), error::ChannelManager> {
+        if let Ok(data) = self.channel_manager_io.ehash_receiver.recv().await {
+            info!(
+                downstream_id = data.downstream_id,
+                channel_id = data.channel_id,
+                pubkey = %data.pubkey.to_bech32(),
+                "Processing RegisterChannelPubkey"
+            );
+
+            self.channel_manager_data.super_safe_lock(|cm_data| {
+                // Store the pubkey
+                cm_data.ehash_pubkey_store.insert(
+                    data.downstream_id,
+                    data.channel_id,
+                    data.pubkey.clone(),
+                );
+
+                // Check for buffered shares
+                let key = (data.downstream_id, data.channel_id);
+                if let Some(pending) = cm_data.pending_ehash_shares.remove(&key) {
+                    let share_count = pending.shares.len();
+                    info!(
+                        downstream_id = data.downstream_id,
+                        channel_id = data.channel_id,
+                        share_count,
+                        "Processing buffered shares after RegisterChannelPubkey"
+                    );
+
+                    // Send all buffered shares to ehash-mint
+                    for share in pending.shares {
+                        let report = share.to_report(&data.pubkey);
+                        cm_data.ehash_report_sender.try_send_share(report);
+                    }
+                }
+            });
+        }
+        Ok(())
     }
 
     // Removes a downstream entry from the Channel Manager’s state.

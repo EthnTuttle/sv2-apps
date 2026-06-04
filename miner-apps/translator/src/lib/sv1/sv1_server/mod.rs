@@ -760,7 +760,7 @@ impl Sv1Server {
                         .downstream_data
                         .safe_lock(|d| {
                             d.extranonce1 = extranonce1;
-                            d.extranonce2_len = m.extranonce_size.into();
+                            d.extranonce2_len = self.config.downstream_extranonce2_size as usize;
                             d.channel_id = Some(m.channel_id);
                             // Set the initial upstream target from OpenExtendedMiningChannelSuccess
                             d.set_upstream_target(initial_target, downstream_id);

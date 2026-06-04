@@ -656,6 +656,12 @@ impl Downstream {
             return Ok(());
         }
         if let Some(notify) = notify {
+            info!(
+                "Down: Sending cached mining.notify after handshake completion for downstream {}. Msg: {}",
+                self.downstream_id,
+                serde_json::to_string(&json_rpc::Message::from((*notify).clone()))
+                    .unwrap_or_default()
+            );
             self.send_job(notify).await?;
         }
         self.downstream_data

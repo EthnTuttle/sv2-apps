@@ -604,7 +604,7 @@ impl Downstream {
         }
 
         if let Some(notify_msg) = cached_notify {
-            info!("Down: Sending cached mining.notify after handshake completion for downstream {}", downstream_id);
+            info!("Down: Sending cached mining.notify after handshake completion for downstream {}. Msg: {}", downstream_id, serde_json::to_string(&notify_msg).unwrap_or_default());
             self.downstream_io
                 .downstream_sv1_sender
                 .send(notify_msg)

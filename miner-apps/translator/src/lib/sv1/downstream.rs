@@ -384,6 +384,7 @@ impl Downstream {
                                 return Ok(());
                             }
                             "mining.notify" => {
+                                info!("Down: Processing mining.notify for downstream {}", downstream_id);
                                 let (pending_set_difficulty, notify_opt) =
                                     self.downstream_data.super_safe_lock(|d| {
                                         let cached_set_difficulty = d.cached_set_difficulty.take();
@@ -474,7 +475,7 @@ impl Downstream {
                                 });
                             }
                             "mining.notify" => {
-                                debug!("Down: SV1 handshake not complete, caching mining.notify");
+                                warn!("Down: SV1 handshake NOT complete for downstream {}, caching mining.notify", downstream_id);
                                 self.downstream_data.super_safe_lock(|d| {
                                     d.cached_notify = Some(message.clone());
                                     let notify =
@@ -560,7 +561,7 @@ impl Downstream {
 
         // Send cached messages in correct order: set_difficulty first, then notify
         if let Some(set_difficulty_msg) = cached_set_difficulty {
-            debug!("Down: Sending cached mining.set_difficulty after handshake completion");
+            info!("Down: Sending cached mining.set_difficulty after handshake completion for downstream {}", downstream_id);
             self.downstream_io
                 .downstream_sv1_sender
                 .send(set_difficulty_msg)
@@ -582,10 +583,12 @@ impl Downstream {
                     d.hashrate = Some(new_hashrate);
                 }
             });
+        } else {
+            warn!("Down: No cached set_difficulty for downstream {} at handshake completion", downstream_id);
         }
 
         if let Some(notify_msg) = cached_notify {
-            debug!("Down: Sending cached mining.notify after handshake completion");
+            info!("Down: Sending cached mining.notify after handshake completion for downstream {}", downstream_id);
             self.downstream_io
                 .downstream_sv1_sender
                 .send(notify_msg)

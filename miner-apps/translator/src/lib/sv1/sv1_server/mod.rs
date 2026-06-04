@@ -128,6 +128,8 @@ pub struct Sv1Server {
     pub(crate) valid_sv1_jobs: Arc<DashMap<ChannelId, Vec<server_to_client::Notify<'static>>>>,
     pub(crate) mode: TproxyMode,
     user_identity: Arc<OnceLock<String>>,
+    /// Jobs received before their prevhash — sent once SetNewPrevHash arrives
+    pending_jobs: Arc<DashMap<ChannelId, stratum_apps::stratum_core::parsers_sv2::Mining<'static>>>,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -221,7 +223,10 @@ impl Sv1Server {
                 .super_safe_lock(|map| map.get(&channel_id).cloned())
             {
                 Some(id) => id,
-                None => return,
+                None => {
+                    warn!("send_to_channel: no downstream for channel_id={}, msg dropped", channel_id);
+                    return;
+                }
             };
 
             let sender = self
@@ -295,6 +300,7 @@ impl Sv1Server {
             valid_sv1_jobs: Arc::new(DashMap::new()),
             mode,
             user_identity: Arc::new(OnceLock::new()),
+            pending_jobs: Arc::new(DashMap::new()),
         }
     }
 
@@ -859,6 +865,7 @@ impl Sv1Server {
                     .get(&m.channel_id)
                     .map(|r| r.value().clone())
                 {
+                    self.pending_jobs.remove(&m.channel_id);
                     let prevhash = prevhash.as_static();
                     let clean_jobs = m.job_id == prevhash.job_id;
                     let notify =
@@ -885,6 +892,9 @@ impl Sv1Server {
                     let notify_msg: stratum_apps::stratum_core::sv1_api::json_rpc::Message =
                         notify.into();
                     self.send_to_channel(job_channel_id, notify_msg).await;
+                } else {
+                    info!("No prevhash yet for channel {}, caching job for later dispatch", m.channel_id);
+                    self.pending_jobs.insert(m.channel_id, Mining::NewExtendedMiningJob(m.into_static()));
                 }
             }
 
@@ -892,6 +902,30 @@ impl Sv1Server {
                 debug!("Received SetNewPrevHash for channel id: {}", m.channel_id);
                 self.prevhashes
                     .insert(m.channel_id, m.clone().into_static());
+                // Check for a pending job that was waiting for this prevhash
+                if let Some((_, pending)) = self.pending_jobs.remove(&m.channel_id) {
+                    info!("Dispatching pending job for channel {} after prevhash arrived", m.channel_id);
+                    if let Mining::NewExtendedMiningJob(job) = pending {
+                        let clean_jobs = job.job_id == m.job_id;
+                        if let Ok(notify) = build_sv1_notify_from_sv2(m.clone().into_static(), job.clone().into_static(), clean_jobs) {
+                            let notify_parsed = notify.clone();
+                            let job_channel_id = if self.mode.is_non_aggregated() {
+                                job.channel_id
+                            } else {
+                                AGGREGATED_CHANNEL_ID
+                            };
+                            {
+                                let mut channel_jobs = self.valid_sv1_jobs.entry(job_channel_id).or_default();
+                                if clean_jobs {
+                                    channel_jobs.clear();
+                                }
+                                channel_jobs.push(notify_parsed);
+                            }
+                            let notify_msg: stratum_apps::stratum_core::sv1_api::json_rpc::Message = notify.into();
+                            self.send_to_channel(job_channel_id, notify_msg).await;
+                        }
+                    }
+                }
             }
 
             Mining::SetTarget(m) => {

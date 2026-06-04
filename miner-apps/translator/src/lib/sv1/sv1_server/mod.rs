@@ -53,7 +53,9 @@ use stratum_apps::{
             Vardiff, VardiffState,
             target::{hash_rate_from_target, hash_rate_to_target},
         },
-        mining_sv2::{CloseChannelOwned, SetNewPrevHashOwned, SetTargetOwned},
+        mining_sv2::{
+            CloseChannelOwned, NewExtendedMiningJobOwned, SetNewPrevHashOwned, SetTargetOwned,
+        },
         parsers_sv2::MiningOwned,
         stratum_translation::{
             sv1_to_sv2::{
@@ -243,6 +245,8 @@ pub struct Sv1Server {
     valid_sv1_jobs: SharedMap<ChannelId, Sv1JobStore<StoredSv1Job>>,
     pub(crate) mode: TproxyMode,
     user_identity: Arc<OnceLock<String>>,
+    /// Jobs received before their prevhash — sent once SetNewPrevHash arrives
+    pending_jobs: SharedMap<ChannelId, NewExtendedMiningJobOwned>,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -345,7 +349,10 @@ impl Sv1Server {
                 .with(&channel_id, |downstream_id| *downstream_id)
             {
                 Some(id) => id,
-                None => return,
+                None => {
+                    warn!("send_to_channel: no downstream for channel_id={}, msg dropped", channel_id);
+                    return;
+                }
             };
 
             let sender = self
@@ -367,6 +374,7 @@ impl Sv1Server {
     /// Cleans up server state and closes communication channels.
     fn cleanup(&self) {
         self.prevhashes.clear();
+        self.pending_jobs.clear();
         self.valid_sv1_jobs.clear();
         let _ = self.aggregated_job_mutation_time.set(None);
         if self.config.downstream_difficulty_config.enable_vardiff {
@@ -448,6 +456,7 @@ impl Sv1Server {
             valid_sv1_jobs: SharedMap::new(),
             mode,
             user_identity: Arc::new(OnceLock::new()),
+            pending_jobs: SharedMap::new(),
         }
     }
 
@@ -1015,6 +1024,102 @@ impl Sv1Server {
         Ok(())
     }
 
+    /// Converts a `NewExtendedMiningJob` into an SV1 `mining.notify`, stores it in the job
+    /// history and delivers it. Jobs whose prevhash is not known yet are parked in
+    /// `pending_jobs` until `SetNewPrevHash` arrives.
+    async fn handle_new_extended_mining_job(
+        &self,
+        m: NewExtendedMiningJobOwned,
+    ) -> TproxyResult<(), error::Sv1Server> {
+        debug!(
+            "Received NewExtendedMiningJob for channel id: {}",
+            m.channel_id
+        );
+        let job_channel_id = if self.mode.is_aggregated() {
+            AGGREGATED_CHANNEL_ID
+        } else {
+            m.channel_id
+        };
+        // Clone the prevhash immediately so shared map access is not held across .await.
+        if let Some(prevhash) = self
+            .prevhashes
+            .with(&job_channel_id, |prevhash| prevhash.clone())
+        {
+            self.pending_jobs.remove(&m.channel_id);
+            let clean_jobs = m.job_id == prevhash.job_id;
+            let notify = build_sv1_notify_from_sv2(prevhash, m.clone(), clean_jobs)
+                .map_err(TproxyError::shutdown)?;
+
+            // A late joiner starts from the current shared work, including any rolled
+            // nTime. Its bootstrap initializes only that miner's view, without mutating
+            // the aggregate history or restarting the shared keepalive interval.
+            if self.mode.is_aggregated() && m.channel_id != AGGREGATED_CHANNEL_ID {
+                if let Some(current) = self.get_last_job(AGGREGATED_CHANNEL_ID) {
+                    let mut current = current.notify;
+                    let original_job_id = Self::extract_original_job_id(&current.job_id)
+                        .unwrap_or_else(|| current.job_id.clone());
+                    if original_job_id != m.job_id.to_string() {
+                        warn!(
+                            channel_id = m.channel_id,
+                            job_id = m.job_id,
+                            active_job_id = %current.job_id,
+                            "Ignoring bootstrap that does not match the shared active job"
+                        );
+                        return Ok(());
+                    }
+                    current.clean_jobs = true;
+                    self.send_to_channel(m.channel_id, current.into()).await;
+                    return Ok(());
+                }
+            }
+
+            // Real upstream jobs and generated keepalives share one history. Serialize
+            // their mutations and restart the shared interval only when that history
+            // advances. A bootstrap can also seed an otherwise empty history.
+            let resets_job_history = clean_jobs
+                && (self.mode.is_non_aggregated() || m.channel_id == AGGREGATED_CHANNEL_ID);
+            let store_notify = || {
+                self.valid_sv1_jobs.with_mut_or_insert_with(
+                    job_channel_id,
+                    || Sv1JobStore::new(self.config.max_past_jobs),
+                    |channel_jobs| {
+                        channel_jobs.activate(
+                            notify.job_id.clone(),
+                            StoredSv1Job::upstream(notify.clone()),
+                            resets_job_history,
+                        );
+                    },
+                );
+            };
+            if self.mode.is_aggregated() && m.channel_id == AGGREGATED_CHANNEL_ID {
+                self.aggregated_job_mutation_time
+                    .with(|last_mutation| {
+                        store_notify();
+                        *last_mutation = Some(Instant::now());
+                    })
+                    .map_err(TproxyError::shutdown)?;
+            } else {
+                store_notify();
+            }
+
+            let notify_msg = Arc::new(notify);
+            // Normal aggregated jobs carry AGGREGATED_CHANNEL_ID and are broadcast. A
+            // bootstrap job for a late joiner carries that downstream's channel ID and
+            // must only be delivered to that miner.
+            self.send_to_channel(m.channel_id, notify_msg).await;
+        } else if m.channel_id == job_channel_id {
+            // Jobs can arrive before their SetNewPrevHash; keep the latest one per channel
+            // and dispatch it once the prevhash arrives. Late-joiner bootstrap jobs are not
+            // cached: the aggregated job dispatched on prevhash reaches them anyway.
+            info!(
+                "No prevhash yet for channel {}, caching job for later dispatch",
+                m.channel_id
+            );
+            self.pending_jobs.insert(m.channel_id, m);
+        }
+        Ok(())
+    }
+
     /// Handles messages received from the upstream SV2 server via the channel manager.
     ///
     /// This method processes various SV2 messages including:
@@ -1206,87 +1311,20 @@ impl Sv1Server {
             }
 
             MiningOwned::NewExtendedMiningJob(m) => {
-                debug!(
-                    "Received NewExtendedMiningJob for channel id: {}",
-                    m.channel_id
-                );
-                let job_channel_id = if self.mode.is_aggregated() {
-                    AGGREGATED_CHANNEL_ID
-                } else {
-                    m.channel_id
-                };
-                // Clone the prevhash immediately so shared map access is not held across .await.
-                if let Some(prevhash) = self
-                    .prevhashes
-                    .with(&job_channel_id, |prevhash| prevhash.clone())
-                {
-                    let clean_jobs = m.job_id == prevhash.job_id;
-                    let notify = build_sv1_notify_from_sv2(prevhash, m.clone(), clean_jobs)
-                        .map_err(TproxyError::shutdown)?;
-
-                    // A late joiner starts from the current shared work, including any rolled
-                    // nTime. Its bootstrap initializes only that miner's view, without mutating
-                    // the aggregate history or restarting the shared keepalive interval.
-                    if self.mode.is_aggregated() && m.channel_id != AGGREGATED_CHANNEL_ID {
-                        if let Some(current) = self.get_last_job(AGGREGATED_CHANNEL_ID) {
-                            let mut current = current.notify;
-                            let original_job_id = Self::extract_original_job_id(&current.job_id)
-                                .unwrap_or_else(|| current.job_id.clone());
-                            if original_job_id != m.job_id.to_string() {
-                                warn!(
-                                    channel_id = m.channel_id,
-                                    job_id = m.job_id,
-                                    active_job_id = %current.job_id,
-                                    "Ignoring bootstrap that does not match the shared active job"
-                                );
-                                return Ok(());
-                            }
-                            current.clean_jobs = true;
-                            self.send_to_channel(m.channel_id, current.into()).await;
-                            return Ok(());
-                        }
-                    }
-
-                    // Real upstream jobs and generated keepalives share one history. Serialize
-                    // their mutations and restart the shared interval only when that history
-                    // advances. A bootstrap can also seed an otherwise empty history.
-                    let resets_job_history = clean_jobs
-                        && (self.mode.is_non_aggregated() || m.channel_id == AGGREGATED_CHANNEL_ID);
-                    let store_notify = || {
-                        self.valid_sv1_jobs.with_mut_or_insert_with(
-                            job_channel_id,
-                            || Sv1JobStore::new(self.config.max_past_jobs),
-                            |channel_jobs| {
-                                channel_jobs.activate(
-                                    notify.job_id.clone(),
-                                    StoredSv1Job::upstream(notify.clone()),
-                                    resets_job_history,
-                                );
-                            },
-                        );
-                    };
-                    if self.mode.is_aggregated() && m.channel_id == AGGREGATED_CHANNEL_ID {
-                        self.aggregated_job_mutation_time
-                            .with(|last_mutation| {
-                                store_notify();
-                                *last_mutation = Some(Instant::now());
-                            })
-                            .map_err(TproxyError::shutdown)?;
-                    } else {
-                        store_notify();
-                    }
-
-                    let notify_msg = Arc::new(notify);
-                    // Normal aggregated jobs carry AGGREGATED_CHANNEL_ID and are broadcast. A
-                    // bootstrap job for a late joiner carries that downstream's channel ID and
-                    // must only be delivered to that miner.
-                    self.send_to_channel(m.channel_id, notify_msg).await;
-                }
+                self.handle_new_extended_mining_job(m).await?;
             }
 
             MiningOwned::SetNewPrevHash(m) => {
                 debug!("Received SetNewPrevHash for channel id: {}", m.channel_id);
                 self.prevhashes.insert(m.channel_id, m.clone());
+                // Dispatch a job that arrived before this prevhash
+                if let Some((_, pending)) = self.pending_jobs.remove(&m.channel_id) {
+                    info!(
+                        "Dispatching pending job for channel {} after prevhash arrived",
+                        m.channel_id
+                    );
+                    self.handle_new_extended_mining_job(pending).await?;
+                }
             }
 
             MiningOwned::SetTarget(m) => {

@@ -571,7 +571,16 @@ impl Downstream {
                     })
                     .map_err(TproxyError::shutdown)?;
                 if ready {
+                    info!(
+                        "Down: Processing mining.notify for downstream {}",
+                        self.downstream_id
+                    );
                     self.send_job(notify).await?;
+                } else {
+                    warn!(
+                        "Down: SV1 handshake NOT complete for downstream {}, caching mining.notify",
+                        self.downstream_id
+                    );
                 }
             }
             Sv1ServerEvent::SetExtranonce {

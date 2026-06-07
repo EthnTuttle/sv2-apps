@@ -36,6 +36,7 @@ use crate::{
 mod channel_manager;
 pub mod config;
 mod downstream;
+pub mod ehash_mint;
 pub mod error;
 mod io_task;
 pub mod jd_mode;
@@ -71,9 +72,57 @@ impl JobDeclaratorClient {
     pub async fn start(&self) {
         info!("Job declarator client starting... setting up subsystems");
 
-        let miner_coinbase_outputs = vec![self.config.get_txout()];
-        let mut encoded_outputs = vec![];
         let mode = JDMode::new(self.config.mode);
+
+        // Initialize ehash-mint client and obtain coinbase script (if configured)
+        let (ehash_report_sender, mint_coinbase_script) = if let Some((client, receiver)) =
+            ehash_mint::EhashMintClient::new(self.config.ehash_mint())
+        {
+            let sender = client.report_sender();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+            // Spawn a bridge task that cancels the mint task when the JDC shuts down
+            let cancellation_token_bridge = self.cancellation_token.clone();
+            tokio::spawn(async move {
+                cancellation_token_bridge.cancelled().await;
+                let _ = shutdown_tx.send(());
+            });
+            let config_clone = self.config.ehash_mint().clone();
+            let script_rx = ehash_mint::start_mint_task(config_clone, receiver, shutdown_rx);
+            // Wait up to 60 seconds for the mint to send its coinbase script
+            let script = match tokio::time::timeout(Duration::from_secs(60), script_rx).await {
+                Ok(Ok(script)) => {
+                    info!(
+                        script_len = script.len(),
+                        "Received coinbase script from ehash-mint"
+                    );
+                    Some(script)
+                }
+                Ok(Err(_)) => {
+                    warn!("ehash-mint script channel closed before delivering script, falling back to config");
+                    None
+                }
+                Err(_) => {
+                    warn!("Timed out waiting for ehash-mint coinbase script (60s), falling back to config");
+                    None
+                }
+            };
+            (sender, script)
+        } else {
+            (ehash_mint::MintMessageSender::Inactive, None)
+        };
+
+        // Build miner_coinbase_outputs from mint script OR fall back to config
+        let miner_coinbase_outputs = if let Some(script) = mint_coinbase_script {
+            use stratum_apps::stratum_core::bitcoin::{Amount, TxOut};
+            vec![TxOut {
+                value: Amount::from_sat(0),
+                script_pubkey: script,
+            }]
+        } else {
+            vec![self.config.get_txout()]
+        };
+
+        let mut encoded_outputs = vec![];
 
         if let Err(e) = miner_coinbase_outputs.consensus_encode(&mut encoded_outputs) {
             error!(error = ?e, "Invalid coinbase output in config");
@@ -115,6 +164,7 @@ impl JobDeclaratorClient {
             self.config.supported_extensions().to_vec(),
             self.config.required_extensions().to_vec(),
             mode.clone(),
+            ehash_report_sender.clone(),
         )
         .await
         {
@@ -449,6 +499,7 @@ impl JobDeclaratorClient {
                         self.config.supported_extensions().to_vec(),
                         self.config.required_extensions().to_vec(),
                         mode.clone(),
+                        ehash_report_sender.clone(),
                     )
                     .await
                     {

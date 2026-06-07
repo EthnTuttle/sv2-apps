@@ -12,6 +12,72 @@ use stratum_apps::{
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
 
+/// Configuration for connecting to an ehash-mint daemon.
+///
+/// When enabled, JDC will connect to the mint over Noise TCP and send share
+/// reports so the mint can issue ecash tokens proportional to mining work.
+#[derive(Debug, Deserialize, Clone)]
+pub struct EhashMintConfig {
+    /// Whether the ehash-mint integration is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The address of the ehash-mint daemon.
+    #[serde(default = "EhashMintConfig::default_address")]
+    pub address: String,
+    /// The port of the ehash-mint daemon.
+    #[serde(default = "EhashMintConfig::default_port")]
+    pub port: u16,
+    /// The Noise authority pubkey of the ehash-mint daemon.
+    pub authority_pubkey: Option<Secp256k1PublicKey>,
+    /// Optional path for fallback share report logging when the mint is unreachable.
+    #[serde(default, deserialize_with = "opt_path_from_toml")]
+    pub fallback_log_path: Option<PathBuf>,
+    /// Timeout in seconds to wait for a pubkey registration before disconnecting
+    /// the downstream. Defaults to 5.
+    #[serde(default = "EhashMintConfig::default_pubkey_timeout_secs")]
+    pub pubkey_timeout_secs: u64,
+}
+
+impl Default for EhashMintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: Self::default_address(),
+            port: Self::default_port(),
+            authority_pubkey: None,
+            fallback_log_path: None,
+            pubkey_timeout_secs: Self::default_pubkey_timeout_secs(),
+        }
+    }
+}
+
+impl EhashMintConfig {
+    fn default_address() -> String {
+        "127.0.0.1".to_string()
+    }
+
+    fn default_port() -> u16 {
+        23420
+    }
+
+    fn default_pubkey_timeout_secs() -> u64 {
+        5
+    }
+
+    /// Returns the socket address built from address + port.
+    pub fn socket_addr(&self) -> SocketAddr {
+        let addr_str = format!("{}:{}", self.address, self.port);
+        SocketAddr::from_str(&addr_str)
+            .unwrap_or_else(|_| SocketAddr::from_str("127.0.0.1:23420").unwrap())
+    }
+
+    /// Returns true if the mint integration is both enabled and has the
+    /// required authority_pubkey configured.
+    pub fn is_configured(&self) -> bool {
+        self.enabled && self.authority_pubkey.is_some()
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct JobDeclaratorClientConfig {
     // The address on which the JDC will listen for incoming connections when acting as an
@@ -32,8 +98,10 @@ pub struct JobDeclaratorClientConfig {
     /// A list of upstream Job Declarator Servers (JDS) that this JDC can connect to.
     /// JDC can fallover between these upstreams.
     upstreams: Vec<Upstream>,
-    /// This is only used during solo-mining.
-    pub coinbase_reward_script: CoinbaseRewardScript,
+    /// This is only used during solo-mining. Optional when ehash-mint is configured
+    /// (the mint provides the coinbase script via MintConnectionSetup).
+    #[serde(default)]
+    pub coinbase_reward_script: Option<CoinbaseRewardScript>,
     /// A signature string identifying this JDC instance.
     jdc_signature: String,
     /// The path to the log file where JDC will write logs.
@@ -63,6 +131,24 @@ pub struct JobDeclaratorClientConfig {
     /// downstreams may request more.
     #[serde(default = "default_reserved_downstream_rollable_extranonce_size")]
     reserved_downstream_rollable_extranonce_size: u8,
+    /// Configuration for the ehash-mint integration.
+    #[serde(default)]
+    ehash_mint: EhashMintConfig,
+    /// Developer mode: skips share PoW validation for E2E testing with simulated miners.
+    /// Only available when compiled with `--features developer_mode`.
+    #[cfg(feature = "developer_mode")]
+    #[serde(default)]
+    developer_mode: bool,
+    /// Warning interval (in minutes) for developer mode periodic log messages.
+    /// Only available when compiled with `--features developer_mode`.
+    #[cfg(feature = "developer_mode")]
+    #[serde(default = "default_developer_mode_warning_interval_mins")]
+    developer_mode_warning_interval_mins: u64,
+}
+
+#[cfg(feature = "developer_mode")]
+fn default_developer_mode_warning_interval_mins() -> u64 {
+    5
 }
 
 /// Default value used by
@@ -102,7 +188,7 @@ impl JobDeclaratorClientConfig {
             cert_validity_sec,
             template_provider_type,
             upstreams,
-            coinbase_reward_script: protocol_config.coinbase_reward_script,
+            coinbase_reward_script: Some(protocol_config.coinbase_reward_script),
             jdc_signature,
             log_file: None,
             shares_per_minute,
@@ -115,6 +201,11 @@ impl JobDeclaratorClientConfig {
             reserved_downstream_rollable_extranonce_size:
                 reserved_downstream_rollable_extranonce_size
                     .unwrap_or(DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE),
+            ehash_mint: EhashMintConfig::default(),
+            #[cfg(feature = "developer_mode")]
+            developer_mode: false,
+            #[cfg(feature = "developer_mode")]
+            developer_mode_warning_interval_mins: default_developer_mode_warning_interval_mins(),
         }
     }
 
@@ -176,9 +267,51 @@ impl JobDeclaratorClientConfig {
     }
 
     pub fn get_txout(&self) -> TxOut {
+        let script = self
+            .coinbase_reward_script
+            .as_ref()
+            .expect("coinbase_reward_script must be set when ehash-mint is not configured");
         TxOut {
             value: Amount::from_sat(0),
-            script_pubkey: self.coinbase_reward_script.script_pubkey().to_owned(),
+            script_pubkey: script.script_pubkey().to_owned(),
+        }
+    }
+
+    /// Returns a reference to the ehash-mint configuration.
+    pub fn ehash_mint(&self) -> &EhashMintConfig {
+        &self.ehash_mint
+    }
+
+    /// Returns the pubkey registration timeout in seconds from the ehash-mint config.
+    pub fn ehash_pubkey_timeout_secs(&self) -> u64 {
+        self.ehash_mint.pubkey_timeout_secs
+    }
+
+    /// Returns whether developer mode is active.
+    ///
+    /// Always returns `false` when compiled without the `developer_mode` feature.
+    pub fn is_developer_mode(&self) -> bool {
+        #[cfg(feature = "developer_mode")]
+        {
+            self.developer_mode
+        }
+        #[cfg(not(feature = "developer_mode"))]
+        {
+            false
+        }
+    }
+
+    /// Returns the developer mode warning interval in minutes.
+    ///
+    /// Returns 5 (the default) when compiled without the `developer_mode` feature.
+    pub fn developer_mode_warning_interval_mins(&self) -> u64 {
+        #[cfg(feature = "developer_mode")]
+        {
+            self.developer_mode_warning_interval_mins
+        }
+        #[cfg(not(feature = "developer_mode"))]
+        {
+            5
         }
     }
 

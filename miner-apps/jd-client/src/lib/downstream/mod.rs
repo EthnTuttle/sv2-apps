@@ -29,6 +29,7 @@ use bitcoin_core_sv2::template_distribution_protocol::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::{
+    ehash_mint::RegisterChannelPubkeyData,
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
     io_task::spawn_io_tasks,
 };
@@ -95,6 +96,8 @@ pub struct Downstream {
     /// Cancelled when this downstream's message loop exits, causing
     /// the associated I/O tasks to shut down.
     pub downstream_cancellation_token: CancellationToken,
+    /// Sender for forwarding RegisterChannelPubkey messages to the channel manager.
+    ehash_sender: Sender<RegisterChannelPubkeyData>,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -177,6 +180,7 @@ impl Downstream {
         task_manager: Arc<TaskManager>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
+        ehash_sender: Sender<RegisterChannelPubkeyData>,
     ) -> Self {
         let (noise_stream_reader, noise_stream_writer) = noise_stream.into_split();
         let (inbound_tx, inbound_rx) = unbounded::<Sv2Frame>();
@@ -218,6 +222,7 @@ impl Downstream {
             downstream_data,
             downstream_id,
             downstream_cancellation_token,
+            ehash_sender,
         }
     }
 
@@ -376,6 +381,14 @@ impl Downstream {
         let header = sv2_frame
             .get_header()
             .expect("frame header must be present");
+
+        // Check for ehash extension messages before standard parsing
+        let extension_type = header.ext_type_without_channel_msg();
+        if extension_type == ehash_sv2::EHASH_EXTENSION_TYPE {
+            let msg_type = header.msg_type();
+            return self.handle_ehash_message(msg_type, sv2_frame.payload()).await;
+        }
+
         let payload = sv2_frame.payload();
         let negotiated_extensions = self
             .downstream_data
@@ -404,6 +417,63 @@ impl Downstream {
                     header.msg_type()
                 );
                 return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles an ehash extension message (e.g., RegisterChannelPubkey) from a downstream.
+    async fn handle_ehash_message(
+        &mut self,
+        msg_type: u8,
+        payload: &mut [u8],
+    ) -> JDCResult<(), error::Downstream> {
+        use ehash_sv2::{EhashMessage, MSG_TYPE_REGISTER_CHANNEL_PUBKEY};
+
+        match msg_type {
+            MSG_TYPE_REGISTER_CHANNEL_PUBKEY => {
+                let ehash_msg: EhashMessage =
+                    (msg_type, payload).try_into().map_err(|e| {
+                        warn!(?e, "Failed to parse ehash RegisterChannelPubkey message");
+                        JDCError::disconnect(
+                            JDCErrorKind::UnexpectedMessage(
+                                ehash_sv2::EHASH_EXTENSION_TYPE,
+                                msg_type,
+                            ),
+                            self.downstream_id,
+                        )
+                    })?;
+                if let EhashMessage::RegisterChannelPubkey(register_msg) = ehash_msg {
+                    let pubkey =
+                        ehash_core::EhashPubkey::from_bytes(register_msg.pubkey_bytes())
+                            .map_err(|e| {
+                                warn!(?e, "Invalid ehash pubkey in RegisterChannelPubkey");
+                                JDCError::disconnect(
+                                    JDCErrorKind::UnexpectedMessage(
+                                        ehash_sv2::EHASH_EXTENSION_TYPE,
+                                        msg_type,
+                                    ),
+                                    self.downstream_id,
+                                )
+                            })?;
+                    self.ehash_sender
+                        .send(RegisterChannelPubkeyData {
+                            downstream_id: self.downstream_id,
+                            channel_id: register_msg.channel_id,
+                            pubkey,
+                        })
+                        .await
+                        .map_err(|e| {
+                            error!(?e, "Failed to send RegisterChannelPubkeyData to channel manager");
+                            JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                        })?;
+                }
+            }
+            _ => {
+                warn!(
+                    msg_type,
+                    "Received unknown ehash message type from downstream"
+                );
             }
         }
         Ok(())

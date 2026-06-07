@@ -19,6 +19,10 @@ path = "src/lib/mod.rs"
 name = "translator_sv2"
 path = "src/main.rs"
 
+[[bin]]
+name = "ehash-translator"
+path = "src/main.rs"
+
 [dependencies]
 stratum-apps = { version = "0.5.0", path = "../../stratum-apps", features = ["translator"] }
 async-channel = "1.5.1"
@@ -32,12 +36,15 @@ clap = { version = "4.5.39", features = ["derive"] }
 hex = "0.4.3"
 hotpath = "0.14.0"
 dashmap = "6.1.0"
+ehash-core = { path = "../../../../crates/ehash-core" }
+ehash-sv2 = { path = "../../../../crates/ehash-sv2" }
 
 [features]
 default = ["monitoring"]
 monitoring = ["stratum-apps/monitoring"]
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+developer_mode = []
 
 
 [dev-dependencies]

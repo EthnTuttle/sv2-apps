@@ -142,11 +142,12 @@ impl TranslatorSv2 {
             sv1_server_to_channel_manager_sender,
             self.config.clone(),
             tproxy_mode,
+            channel_manager_to_upstream_sender.clone(),
         ));
 
         info!("Initializing upstream connection...");
 
-        let mut channel_manager: Arc<ChannelManager> = Arc::new(ChannelManager::new(
+        let mut cm = ChannelManager::new(
             channel_manager_to_upstream_sender,
             upstream_to_channel_manager_receiver,
             channel_manager_to_sv1_server_sender.clone(),
@@ -156,7 +157,9 @@ impl TranslatorSv2 {
             tproxy_mode,
             #[cfg(feature = "monitoring")]
             self.config.downstream_difficulty_config.enable_vardiff,
-        ));
+        );
+        cm.set_developer_mode(self.config.downstream_difficulty_config.is_developer_mode());
+        let mut channel_manager: Arc<ChannelManager> = Arc::new(cm);
 
         if let Err(e) = self
             .initialize_upstream(
@@ -275,10 +278,11 @@ impl TranslatorSv2 {
                                     channel_manager_to_sv1_server_receiver,
                                     sv1_server_to_channel_manager_sender,
                                     self.config.clone(),
-                                    tproxy_mode
+                                    tproxy_mode,
+                                    channel_manager_to_upstream_sender.clone(),
                                 ));
 
-                                channel_manager = Arc::new(ChannelManager::new(
+                                let mut cm_fallback = ChannelManager::new(
                                     channel_manager_to_upstream_sender,
                                     upstream_to_channel_manager_receiver,
                                     channel_manager_to_sv1_server_sender,
@@ -288,7 +292,9 @@ impl TranslatorSv2 {
                                     tproxy_mode,
                                     #[cfg(feature = "monitoring")]
                                     self.config.downstream_difficulty_config.enable_vardiff,
-                                ));
+                                );
+                                cm_fallback.set_developer_mode(self.config.downstream_difficulty_config.is_developer_mode());
+                                channel_manager = Arc::new(cm_fallback);
 
                                 if let Err(e) = self.initialize_upstream(
                                     &mut upstream_addresses,
@@ -439,8 +445,14 @@ impl TranslatorSv2 {
         required_extensions: Vec<u16>,
         channel_manager_instance: Arc<ChannelManager>,
     ) -> Result<(), TproxyErrorKind> {
-        const MAX_RETRIES: usize = 3;
+        const MAX_RETRIES: usize = 30;
         let upstream_len = upstreams.len();
+
+        // Reset tried_or_flagged for all upstreams so fallback can retry them
+        for entry in upstreams.iter_mut() {
+            entry.tried_or_flagged = false;
+        }
+
         for (i, upstream_entry) in upstreams.iter_mut().enumerate() {
             // Skip upstreams already marked as malicious. We’ve previously failed or
             // blacklisted them, so no need to warn or attempt reconnecting again.
@@ -460,7 +472,7 @@ impl TranslatorSv2 {
             );
             for attempt in 1..=MAX_RETRIES {
                 info!("Connection attempt {}/{}...", attempt, MAX_RETRIES);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
 
                 match try_initialize_upstream(
                     upstream_entry,

@@ -35,7 +35,6 @@ use tracing::{debug, error, warn};
 use crate::{
     error::{self, Action, LoopControl, PoolError, PoolErrorKind, PoolResult},
     io_task::spawn_io_tasks,
-    utils::PayoutMode,
 };
 
 mod common_message_handler;
@@ -58,8 +57,6 @@ pub struct DownstreamData {
     pub channel_id_factory: AtomicU32,
     /// Extensions that have been successfully negotiated with this client
     pub negotiated_extensions: Vec<u16>,
-    /// Payout mode derived from user_identity (None until channel is opened)
-    pub payout_mode: Option<PayoutMode>,
 }
 
 /// Communication layer for a downstream connection.
@@ -192,7 +189,6 @@ impl Downstream {
             group_channel,
             channel_id_factory,
             negotiated_extensions: vec![],
-            payout_mode: None,
         }));
 
         Downstream {

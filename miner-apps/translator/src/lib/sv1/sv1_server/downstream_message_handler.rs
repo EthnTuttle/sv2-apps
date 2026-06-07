@@ -91,6 +91,25 @@ impl IsServer<'static> for Sv1Server {
         let downstream_id = client_id.expect("Downstream id should exist");
         info!("Received mining.authorize from Sv1 downstream {downstream_id}");
         debug!("Down: Handling mining.authorize: {}", request);
+
+        // Validate hpub from username if present
+        match ehash_core::parse_hpub_from_username(&request.name) {
+            Some(pubkey) => {
+                info!(
+                    "Downstream {}: valid hpub detected in authorize (pubkey={})",
+                    downstream_id,
+                    pubkey.to_bech32()
+                );
+            }
+            None => {
+                warn!(
+                    "Downstream {}: no valid hpub in authorize username '{}'. \
+                     Miner will not receive ehash tokens.",
+                    downstream_id, request.name
+                );
+            }
+        }
+
         Ok(true)
     }
 

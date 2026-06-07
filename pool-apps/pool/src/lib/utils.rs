@@ -1,4 +1,4 @@
-use std::{convert::TryFrom, net::SocketAddr};
+use std::net::SocketAddr;
 use stratum_apps::{
     stratum_core::{
         binary_sv2::Str0255,
@@ -10,8 +10,6 @@ use stratum_apps::{
 };
 
 use crate::error::PoolErrorKind;
-
-pub use stratum_apps::payout::{PayoutMode, PayoutModeError};
 
 pub(crate) type DownstreamMessage = (Mining<'static>, Option<Vec<Tlv>>);
 

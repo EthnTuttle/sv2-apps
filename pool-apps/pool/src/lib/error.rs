@@ -198,10 +198,6 @@ pub enum PoolErrorKind {
     JobNotFound,
     /// Invalid Key
     InvalidKey,
-    ///Error when parsing the PayoutMode for Solo Mining Mode
-    PayoutModeError(String),
-    /// JDS error (from embedded Job Declaration Server)
-    Jds(jd_server_sv2::error::JDSErrorKind),
     /// Timeout error
     Timeout,
 }
@@ -294,8 +290,6 @@ impl std::fmt::Display for PoolErrorKind {
             Configuration(e) => write!(f, "Configuration error: {e}"),
             JobNotFound => write!(f, "Job not found"),
             InvalidKey => write!(f, "Invalid key used during noise handshake"),
-            PayoutModeError(e) => write!(f, "Unable to parse the PayoutMode: {e}"),
-            Jds(e) => write!(f, "JDS error: {e:?}"),
             Timeout => write!(f, "Time out error"),
         }
     }
@@ -349,11 +343,6 @@ impl From<String> for PoolErrorKind {
     }
 }
 
-impl From<stratum_apps::payout::PayoutModeError> for PoolErrorKind {
-    fn from(e: stratum_apps::payout::PayoutModeError) -> PoolErrorKind {
-        PoolErrorKind::PayoutModeError(e.to_string())
-    }
-}
 
 impl From<framing_sv2::Error> for PoolErrorKind {
     fn from(e: framing_sv2::Error) -> PoolErrorKind {
@@ -421,11 +410,6 @@ impl From<ShareValidationError> for PoolErrorKind {
     }
 }
 
-impl From<jd_server_sv2::error::JDSErrorKind> for PoolErrorKind {
-    fn from(value: jd_server_sv2::error::JDSErrorKind) -> Self {
-        PoolErrorKind::Jds(value)
-    }
-}
 
 impl<Owner> HandlerErrorType for PoolError<Owner> {
     fn parse_error(error: ParserError) -> Self {

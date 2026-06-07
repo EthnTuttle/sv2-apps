@@ -190,6 +190,20 @@ pub struct DownstreamDifficultyConfig {
     /// frequently enough (e.g., due to low Bitcoin mempool activity).
     /// Set to 0 to disable keepalive jobs.
     pub job_keepalive_interval_secs: u16,
+    /// Developer mode: skips share validation and generates unique share hashes.
+    /// WARNING: Only for development/testing. Never use in production.
+    #[cfg(feature = "developer_mode")]
+    #[serde(default)]
+    pub developer_mode: bool,
+    /// Interval in minutes between developer mode warning messages.
+    #[cfg(feature = "developer_mode")]
+    #[serde(default = "default_developer_mode_warning_interval")]
+    pub developer_mode_warning_interval_mins: u64,
+}
+
+#[cfg(feature = "developer_mode")]
+fn default_developer_mode_warning_interval() -> u64 {
+    5
 }
 
 impl DownstreamDifficultyConfig {
@@ -205,6 +219,34 @@ impl DownstreamDifficultyConfig {
             shares_per_minute,
             enable_vardiff,
             job_keepalive_interval_secs,
+            #[cfg(feature = "developer_mode")]
+            developer_mode: false,
+            #[cfg(feature = "developer_mode")]
+            developer_mode_warning_interval_mins: default_developer_mode_warning_interval(),
+        }
+    }
+
+    /// Returns true if developer mode is enabled.
+    pub fn is_developer_mode(&self) -> bool {
+        #[cfg(feature = "developer_mode")]
+        {
+            self.developer_mode
+        }
+        #[cfg(not(feature = "developer_mode"))]
+        {
+            false
+        }
+    }
+
+    /// Returns the developer mode warning interval in minutes.
+    pub fn developer_mode_warning_interval_mins(&self) -> u64 {
+        #[cfg(feature = "developer_mode")]
+        {
+            self.developer_mode_warning_interval_mins
+        }
+        #[cfg(not(feature = "developer_mode"))]
+        {
+            5
         }
     }
 }

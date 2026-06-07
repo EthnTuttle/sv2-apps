@@ -33,9 +33,11 @@ use crate::{
     channel_manager::{
         ChannelManager, ChannelManagerIo, SharesOrderedByDiff, SOLO_FULL_EXTRANONCE_SIZE,
     },
+    ehash_mint::{PendingChannelShares, PendingShareData, ShareReportData},
     error::{self, JDCError, JDCErrorKind},
     utils::{add_share_to_cache, create_close_channel_msg},
 };
+use stratum_apps::stratum_core::bitcoin::hashes::Hash;
 
 /// `RouteMessageTo` is an abstraction used to route protocol messages
 /// to the appropriate subsystem connected to the JDC.
@@ -985,7 +987,20 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     return Ok(vec![(downstream_id, Mining::CloseChannel(create_close_channel_msg(channel_id, "invalid-channel-id"))).into()]);
                 };
                 vardiff.increment_shares_since_last_update();
-                let res = standard_channel.validate_share(msg.clone());
+                let res = if self.is_developer_mode() {
+                    self.log_developer_mode_warning();
+                    // In developer mode, generate a unique hash from share metadata
+                    // instead of calling validate_share()
+                    let mut hash_input = Vec::new();
+                    hash_input.extend_from_slice(&channel_id.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.sequence_number.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.nonce.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.ntime.to_le_bytes());
+                    let dev_hash = sha256d::Hash::hash(&hash_input);
+                    Ok(ShareValidationResult::Valid(dev_hash))
+                } else {
+                    standard_channel.validate_share(msg.clone())
+                };
                 let mut is_downstream_share_valid = false;
                 let mut downstream_share_hash: Option<sha256d::Hash> = None;
                 match res {
@@ -1250,9 +1265,24 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     return Ok(vec![(downstream_id, Mining::CloseChannel(create_close_channel_msg(channel_id, "invalid-channel-id"))).into()]);
                 };
                 vardiff.increment_shares_since_last_update();
-                let res = extended_channel.validate_share(msg.clone());
+                let res = if self.is_developer_mode() {
+                    self.log_developer_mode_warning();
+                    // In developer mode, generate a unique hash from share metadata
+                    // instead of calling validate_share()
+                    let mut hash_input = Vec::new();
+                    hash_input.extend_from_slice(&channel_id.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.sequence_number.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.nonce.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.ntime.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.extranonce.to_vec());
+                    let dev_hash = sha256d::Hash::hash(&hash_input);
+                    Ok(ShareValidationResult::Valid(dev_hash))
+                } else {
+                    extended_channel.validate_share(msg.clone())
+                };
                 let mut is_downstream_share_valid = false;
                 let mut downstream_share_hash: Option<sha256d::Hash> = None;
+                let mut is_block_found = false;
                 match res {
                     Ok(ShareValidationResult::Valid(share_hash)) => {
                         let share_accounting = extended_channel.get_share_accounting();
@@ -1277,6 +1307,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     Ok(ShareValidationResult::BlockFound(share_hash, template_id, coinbase)) => {
                         info!("SubmitSharesExtended on downstream channel: 💰 Block Found!!! 💰{share_hash}");
                         downstream_share_hash = Some(share_hash);
+                        is_block_found = true;
                         if let Some(template_id) = template_id {
                             info!("SubmitSharesExtended: Propagating solution to the Template Provider.");
                             let solution = SubmitSolution {
@@ -1319,6 +1350,45 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
 
                 if !is_downstream_share_valid{
                     return Ok(messages);
+                }
+
+                // --- ehash-mint share reporting ---
+                if let Some(share_hash) = downstream_share_hash {
+                    let share_hash_bytes = share_hash.to_byte_array();
+
+                    // Calculate difficulty ratio from channel target vs network target
+                    let channel_target_bytes = extended_channel.get_target().to_le_bytes();
+                    let network_target_bytes = prev_hash.target.inner_as_ref();
+                    let channel_val = u64::from_le_bytes(channel_target_bytes[0..8].try_into().unwrap_or([0u8; 8]));
+                    let network_val = u64::from_le_bytes(network_target_bytes[0..8].try_into().unwrap_or([1u8; 8]));
+                    let difficulty_ratio = if channel_val == 0 { 0.001 } else { (network_val as f64) / (channel_val as f64) };
+
+                    // Only set block_found=true for solo mining mode
+                    let block_found = is_block_found && self.mode.is_solo_mining();
+
+                    // Look up pubkey in ehash_pubkey_store for (downstream_id, channel_id)
+                    if let Some(pubkey) = channel_manager_data.ehash_pubkey_store.get(downstream_id, channel_id) {
+                        let mut pubkey_bytes = [0u8; 33];
+                        pubkey_bytes.copy_from_slice(pubkey.as_bytes());
+                        let report = ShareReportData {
+                            pubkey: pubkey_bytes,
+                            share_hash: share_hash_bytes,
+                            difficulty_ratio,
+                            block_found,
+                        };
+                        channel_manager_data.ehash_report_sender.try_send_share(report);
+                    } else {
+                        // Buffer in pending_ehash_shares until pubkey arrives
+                        let pending = channel_manager_data
+                            .pending_ehash_shares
+                            .entry((downstream_id, channel_id))
+                            .or_insert_with(|| PendingChannelShares::new(channel_manager_data.ehash_pubkey_timeout_secs));
+                        pending.push(PendingShareData {
+                            share_hash: share_hash_bytes,
+                            difficulty_ratio,
+                            block_found,
+                        });
+                    }
                 }
 
                 if let Some(upstream_channel) = channel_manager_data.upstream_channel.as_mut() {

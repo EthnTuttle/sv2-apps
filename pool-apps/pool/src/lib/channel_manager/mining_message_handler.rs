@@ -1,8 +1,11 @@
-use std::{convert::TryFrom, sync::atomic::Ordering};
+use std::sync::atomic::Ordering;
 
 use stratum_apps::stratum_core::{
     binary_sv2::Str0255,
-    bitcoin::Target,
+    bitcoin::{
+        hashes::{sha256d, Hash},
+        Amount, Target, TxOut,
+    },
     channels_sv2::{
         server::{
             error::{ExtendedChannelError, StandardChannelError},
@@ -23,12 +26,10 @@ use stratum_apps::stratum_core::{
 };
 use tracing::{error, info};
 
-use jd_server_sv2::job_declarator::SetCustomMiningJobResponse;
-
 use crate::{
     channel_manager::{ChannelManager, RouteMessageTo, CLIENT_SEARCH_SPACE_BYTES},
     error::{self, PoolError, PoolErrorKind},
-    utils::{create_close_channel_msg, PayoutMode, PayoutModeError},
+    utils::create_close_channel_msg,
 };
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -140,29 +141,12 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                 return Err(PoolError::disconnect(PoolErrorKind::LastNewPrevhashNotFound, downstream_id));
             };
 
-            let payout_mode = match PayoutMode::try_from(user_identity.as_str()) {
-                Ok(mode) => mode,
-                Err(PayoutModeError::NoPayoutMode(_)) => PayoutMode::FullDonation,
-                Err(_) => {
-                    error!("Invalid user_identity '{}': does not match any supported identity format", user_identity);
-                    let open_standard_mining_channel_error = OpenMiningChannelError {
-                        request_id,
-                        error_code: ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_USER_IDENTITY
-                            .to_string()
-                            .try_into()
-                            .expect("error code must be valid string"),
-                    };
-                    return Ok(vec![(downstream_id, Mining::OpenMiningChannelError(open_standard_mining_channel_error)).into()]);
-                }
-            };
-
-            let coinbase_outputs = payout_mode.coinbase_outputs(
-                last_future_template.coinbase_tx_value_remaining,
-                &self.coinbase_reward_script,
-            );
+            let coinbase_outputs = vec![TxOut {
+                value: Amount::from_sat(last_future_template.coinbase_tx_value_remaining),
+                script_pubkey: self.coinbase_reward_script.script_pubkey(),
+            }];
 
             downstream.downstream_data.super_safe_lock(|downstream_data| {
-                downstream_data.payout_mode = Some(payout_mode);
 
                 let nominal_hash_rate = msg.nominal_hash_rate;
                 let requested_max_target = Target::from_le_bytes(msg.max_target.inner_as_ref().try_into().unwrap());
@@ -334,30 +318,6 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             }
                         };
 
-                        let payout_mode = match PayoutMode::try_from(user_identity.as_str()) {
-                            Ok(mode) => mode,
-                            Err(PayoutModeError::NoPayoutMode(_)) => PayoutMode::FullDonation,
-                            Err(_) => {
-                                error!("Invalid user_identity '{}': does not match any supported identity format", user_identity);
-                                let open_extended_mining_channel_error = OpenMiningChannelError {
-                                    request_id,
-                                    error_code: ERROR_CODE_OPEN_MINING_CHANNEL_INVALID_USER_IDENTITY
-                                        .to_string()
-                                        .try_into()
-                                        .expect("error code must be valid string"),
-                                };
-                                return Ok(vec![(
-                                    downstream_id,
-                                    Mining::OpenMiningChannelError(
-                                        open_extended_mining_channel_error,
-                                    ),
-                                )
-                                    .into()]);
-                            }
-                        };
-
-                        downstream_data.payout_mode = Some(payout_mode.clone());
-
                         let channel_id = downstream_data
                             .channel_id_factory
                             .fetch_add(1, Ordering::SeqCst);
@@ -471,10 +431,10 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             // future extended job
                             // and the SetNewPrevHash message
                         } else {
-                            let coinbase_outputs = payout_mode.coinbase_outputs(
-                                last_future_template.coinbase_tx_value_remaining,
-                                &self.coinbase_reward_script,
-                            );
+                            let coinbase_outputs = vec![TxOut {
+                                value: Amount::from_sat(last_future_template.coinbase_tx_value_remaining),
+                                script_pubkey: self.coinbase_reward_script.script_pubkey(),
+                            }];
 
                             extended_channel.on_new_template(
                                 last_future_template.clone(),
@@ -590,9 +550,21 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     return Ok(vec![(downstream_id, Mining::CloseChannel(create_close_channel_msg(channel_id, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID))).into()]);
                 };
 
-                let res = standard_channel.validate_share(msg.clone());
                 vardiff.increment_shares_since_last_update();
-
+                let res = if self.is_developer_mode() {
+                    self.log_developer_mode_warning();
+                    // In developer mode, generate a unique hash from share metadata
+                    // instead of calling validate_share()
+                    let mut hash_input = Vec::new();
+                    hash_input.extend_from_slice(&channel_id.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.sequence_number.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.nonce.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.ntime.to_le_bytes());
+                    let dev_hash = sha256d::Hash::hash(&hash_input);
+                    Ok(ShareValidationResult::Valid(dev_hash))
+                } else {
+                    standard_channel.validate_share(msg.clone())
+                };
 
                 match res {
                     Ok(ShareValidationResult::Valid(share_hash)) => {
@@ -790,8 +762,22 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                     return Ok(vec![(downstream_id, Mining::CloseChannel(create_close_channel_msg(channel_id, ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID))).into()]);
                 };
 
-                let res = extended_channel.validate_share(msg.clone());
                 vardiff.increment_shares_since_last_update();
+                let res = if self.is_developer_mode() {
+                    self.log_developer_mode_warning();
+                    // In developer mode, generate a unique hash from share metadata
+                    // instead of calling validate_share()
+                    let mut hash_input = Vec::new();
+                    hash_input.extend_from_slice(&channel_id.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.sequence_number.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.nonce.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.ntime.to_le_bytes());
+                    hash_input.extend_from_slice(&msg.extranonce.to_vec());
+                    let dev_hash = sha256d::Hash::hash(&hash_input);
+                    Ok(ShareValidationResult::Valid(dev_hash))
+                } else {
+                    extended_channel.validate_share(msg.clone())
+                };
 
                 match res {
                     Ok(ShareValidationResult::Valid(share_hash)) => {
@@ -1108,46 +1094,9 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
         let downstream_id =
             client_id.expect("client_id must be present for downstream_id extraction");
 
-        let Some(ref mut job_declarator) = self.job_declarator else {
-            let error = SetCustomMiningJobError {
-                request_id: msg.request_id,
-                channel_id: msg.channel_id,
-                error_code: ERROR_CODE_SET_CUSTOM_MINING_JOB_JD_NOT_SUPPORTED
-                    .to_string()
-                    .try_into()
-                    .expect("error code must be valid string"),
-            };
-            let message: RouteMessageTo =
-                (downstream_id, Mining::SetCustomMiningJobError(error)).into();
-            message
-                .forward(&self.channel_manager_io)
-                .await
-                .map_err(|e| PoolError::disconnect(e, downstream_id))?;
-            return Ok(());
-        };
-
         let msg_static = msg.clone().into_static();
 
-        // Step 1: Validate the custom job via JDS (token + job validation).
-        let jds_response = job_declarator
-            .handle_set_custom_mining_job(msg_static.clone(), _tlv_fields)
-            .await
-            .map_err(|e| PoolError::shutdown(PoolErrorKind::Jds(e.into())))?;
-
-        if let SetCustomMiningJobResponse::Error(jds_err) = jds_response {
-            let message: RouteMessageTo = (
-                downstream_id,
-                Mining::SetCustomMiningJobError(jds_err.into_static()),
-            )
-                .into();
-            message
-                .forward(&self.channel_manager_io)
-                .await
-                .map_err(|e| PoolError::disconnect(e, downstream_id))?;
-            return Ok(());
-        }
-
-        // Step 2: JDS validated successfully — commit the job to the extended channel.
+        // Commit the custom job directly to the extended channel.
         let message: RouteMessageTo =
             self.channel_manager_data
                 .super_safe_lock(|channel_manager_data| {

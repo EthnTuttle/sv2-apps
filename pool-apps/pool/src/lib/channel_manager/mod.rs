@@ -42,8 +42,6 @@ use stratum_apps::{
 use tokio::{net::TcpListener, select};
 use tracing::{debug, error, info, warn};
 
-use jd_server_sv2::job_declarator::JobDeclarator;
-
 use crate::{
     config::PoolConfig,
     downstream::Downstream,
@@ -126,8 +124,12 @@ pub struct ChannelManager {
     supported_extensions: Vec<u16>,
     /// Protocol extensions that the pool requires (clients must support these).
     required_extensions: Vec<u16>,
-    /// Embedded Job Declaration engine (present when `[jds]` config is set).
-    job_declarator: Option<JobDeclarator>,
+    /// Whether the pool is running in developer mode (skips share PoW validation).
+    developer_mode: bool,
+    /// Timestamp of the last developer mode warning log.
+    developer_mode_last_warning: Arc<std::sync::atomic::AtomicU64>,
+    /// Interval in minutes between developer mode warning logs.
+    developer_mode_warning_interval_mins: u64,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -175,7 +177,6 @@ impl ChannelManager {
         tp_receiver: Receiver<TemplateDistribution<'static>>,
         downstream_receiver: Receiver<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
         coinbase_outputs: Vec<u8>,
-        job_declarator: Option<JobDeclarator>,
     ) -> PoolResult<Self, error::ChannelManager> {
         // Simulating a scenario where there are multiple mining servers,
         // `server_id` is used as `local_prefix_bytes` so each pool instance
@@ -185,6 +186,9 @@ impl ChannelManager {
         let extranonce_allocator =
             ExtranonceAllocator::new(local_prefix_bytes, FULL_EXTRANONCE_SIZE, POOL_MAX_CHANNELS)
                 .map_err(PoolError::shutdown)?;
+
+        let developer_mode = config.is_developer_mode();
+        let developer_mode_warning_interval_mins = config.developer_mode_warning_interval_mins();
 
         let channel_manager_data = Arc::new(Mutex::new(ChannelManagerData {
             downstream: HashMap::new(),
@@ -212,10 +216,45 @@ impl ChannelManager {
             coinbase_reward_script: config.coinbase_reward_script().clone(),
             supported_extensions: config.supported_extensions().to_vec(),
             required_extensions: config.required_extensions().to_vec(),
-            job_declarator,
+            developer_mode,
+            developer_mode_last_warning: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            developer_mode_warning_interval_mins,
         };
 
         Ok(channel_manager)
+    }
+
+    /// Returns whether the pool is running in developer mode.
+    pub fn is_developer_mode(&self) -> bool {
+        self.developer_mode
+    }
+
+    /// Log a rate-limited developer mode warning.
+    ///
+    /// Uses an `AtomicU64` to track the last warning timestamp so multiple
+    /// threads can call this without contention. Warnings are suppressed if
+    /// the configured interval has not elapsed.
+    pub fn log_developer_mode_warning(&self) {
+        if !self.developer_mode {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let interval_secs = self.developer_mode_warning_interval_mins * 60;
+        let last = self
+            .developer_mode_last_warning
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) >= interval_secs {
+            self.developer_mode_last_warning
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+            warn!(
+                "Pool is running in DEVELOPER MODE. \
+                 Share PoW validation is bypassed. \
+                 DO NOT use this in production."
+            );
+        }
     }
 
     // Bootstraps a group channel with the given parameters.

@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -33,6 +33,7 @@ use stratum_apps::{
             target::{hash_rate_from_target, hash_rate_to_target},
             Vardiff, VardiffState,
         },
+        codec_sv2::StandardSv2Frame,
         extensions_sv2::UserIdentity,
         mining_sv2::{CloseChannel, SetNewPrevHash, SetTarget},
         parsers_sv2::{Mining, Tlv, TlvField},
@@ -46,7 +47,7 @@ use stratum_apps::{
         sv1_api::{json_rpc, server_to_client, utils::HexU32Be, IsServer},
     },
     task_manager::TaskManager,
-    utils::types::{ChannelId, DownstreamId, Hashrate, RequestId, SharesPerMinute},
+    utils::types::{ChannelId, DownstreamId, Hashrate, RequestId, SharesPerMinute, Sv2Frame},
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -128,6 +129,10 @@ pub struct Sv1Server {
     pub(crate) valid_sv1_jobs: Arc<DashMap<ChannelId, Vec<server_to_client::Notify<'static>>>>,
     pub(crate) mode: TproxyMode,
     user_identity: Arc<OnceLock<String>>,
+    /// Sender for ehash extension messages (RegisterChannelPubkey) to upstream.
+    ehash_upstream_sender: Sender<Sv2Frame>,
+    /// Last time a developer mode warning was logged (epoch seconds).
+    developer_mode_last_warning: Arc<AtomicU64>,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -273,6 +278,7 @@ impl Sv1Server {
         channel_manager_sender: Sender<(Mining<'static>, Option<Vec<Tlv>>)>,
         config: TranslatorConfig,
         mode: TproxyMode,
+        ehash_upstream_sender: Sender<Sv2Frame>,
     ) -> Self {
         let shares_per_minute = config.downstream_difficulty_config.shares_per_minute;
         let sv1_server_io = Sv1ServerIo::new(channel_manager_receiver, channel_manager_sender);
@@ -295,6 +301,8 @@ impl Sv1Server {
             valid_sv1_jobs: Arc::new(DashMap::new()),
             mode,
             user_identity: Arc::new(OnceLock::new()),
+            ehash_upstream_sender,
+            developer_mode_last_warning: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -308,6 +316,85 @@ impl Sv1Server {
         self.user_identity
             .get()
             .expect("user identity should exist")
+    }
+
+    /// Logs a developer mode warning at most once per configured interval.
+    pub fn log_developer_mode_warning(&self) {
+        let interval_secs =
+            self.config.downstream_difficulty_config.developer_mode_warning_interval_mins() * 60;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let last = self.developer_mode_last_warning.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= interval_secs {
+            self.developer_mode_last_warning.store(now, Ordering::Relaxed);
+            warn!(
+                "DEVELOPER MODE ACTIVE: share validation is bypassed. \
+                 Do NOT use in production!"
+            );
+        }
+    }
+
+    /// Sends a RegisterChannelPubkey ehash message upstream.
+    ///
+    /// This is called after a downstream miner's hpub has been validated
+    /// to associate their pubkey with the assigned channel_id.
+    pub async fn send_register_channel_pubkey(
+        &self,
+        channel_id: u32,
+        pubkey: &ehash_core::EhashPubkey,
+    ) {
+        use ehash_sv2::{EhashMessage, RegisterChannelPubkey};
+        use stratum_apps::stratum_core::parsers_sv2::IsSv2Message;
+
+        let pubkey_bytes: Vec<u8> = pubkey.as_bytes().to_vec();
+        let compressed_pubkey = match pubkey_bytes.try_into() {
+            Ok(pk) => pk,
+            Err(e) => {
+                error!("Failed to convert pubkey bytes for RegisterChannelPubkey: {:?}", e);
+                return;
+            }
+        };
+        let register_msg = RegisterChannelPubkey::new(channel_id, compressed_pubkey);
+        let ehash_msg: EhashMessage<'static> = register_msg.into();
+        let msg_type = ehash_msg.message_type();
+        let ext_type = ehash_msg.extension_type();
+        let channel_bit = ehash_msg.channel_bit();
+
+        let frame: ehash_sv2::Sv2Frame<EhashMessage<'static>, Vec<u8>> =
+            match ehash_sv2::Sv2Frame::from_message(ehash_msg, msg_type, ext_type, channel_bit) {
+                Some(f) => f,
+                None => {
+                    error!("Failed to build ehash frame for RegisterChannelPubkey");
+                    return;
+                }
+            };
+
+        // Serialize the ehash frame into raw bytes, then build a StandardSv2Frame
+        let encoded_len = frame.encoded_length();
+        let mut frame_bytes = vec![0u8; encoded_len];
+        if let Err(e) = frame.serialize(&mut frame_bytes) {
+            error!("Failed to serialize ehash frame: {:?}", e);
+            return;
+        }
+        let sv2_frame: Sv2Frame = match StandardSv2Frame::from_bytes(frame_bytes.into()) {
+            Ok(f) => f,
+            Err(e) => {
+                error!("Failed to convert ehash frame to StandardSv2Frame: {}", e);
+                return;
+            }
+        };
+
+        if let Err(e) = self.ehash_upstream_sender.send(sv2_frame).await {
+            error!("Failed to send RegisterChannelPubkey upstream: {:?}", e);
+        } else {
+            info!(
+                "Sent RegisterChannelPubkey for channel_id={}, pubkey={}",
+                channel_id,
+                pubkey.to_bech32()
+            );
+        }
     }
 
     /// Starts the SV1 server and begins accepting connections.
@@ -645,9 +732,13 @@ impl Sv1Server {
             let user_identity = downstream
                 .downstream_data
                 .super_safe_lock(|d| d.user_identity.clone());
+            // Use worker suffix for TLV if the username is an hpub format,
+            // otherwise use the full (truncated) user_identity.
+            let tlv_name = ehash_core::extract_worker_suffix(&user_identity)
+                .unwrap_or(&user_identity);
             // Considering we are trucating user identity to 32 bytes,
             // If an error happen we should disconnect the downstream.
-            UserIdentity::new(&user_identity)
+            UserIdentity::new(tlv_name)
                 .map_err(|e| {
                     TproxyError::disconnect(
                         TproxyErrorKind::General(e.into()),
@@ -842,6 +933,17 @@ impl Sv1Server {
                                 downstream_id,
                             )
                         })?;
+                    }
+
+                    // If the downstream has an hpub in user_identity, send RegisterChannelPubkey
+                    let user_identity = downstream
+                        .downstream_data
+                        .super_safe_lock(|d| d.user_identity.clone());
+                    if let Some(pubkey) =
+                        ehash_core::parse_hpub_from_username(&user_identity)
+                    {
+                        self.send_register_channel_pubkey(m.channel_id, &pubkey)
+                            .await;
                     }
                 } else {
                     error!("Downstream not found for downstream_id: {}", downstream_id);
@@ -1490,10 +1592,11 @@ mod tests {
     fn create_test_sv1_server() -> Sv1Server {
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let config = create_test_config();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode)
+        Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode, ehash_sender)
     }
 
     #[test]
@@ -1512,9 +1615,10 @@ mod tests {
 
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode, ehash_sender);
 
         assert!(server.config.downstream_difficulty_config.enable_vardiff);
     }
@@ -1553,10 +1657,11 @@ mod tests {
 
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
 
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode, ehash_sender);
         let target: Target = hash_rate_to_target(200.0, 5.0).unwrap();
 
         let set_target = SetTarget {
@@ -1575,9 +1680,10 @@ mod tests {
 
         let (cm_sender, _cm_receiver) = unbounded();
         let (_downstream_sender, cm_receiver) = unbounded();
+        let (ehash_sender, _ehash_receiver) = unbounded();
         let addr = "127.0.0.1:3333".parse().unwrap();
         let tproxy_mode = TproxyMode::from(config.aggregate_channels);
-        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode);
+        let server = Sv1Server::new(addr, cm_receiver, cm_sender, config, tproxy_mode, ehash_sender);
         let target: Target = hash_rate_to_target(200.0, 5.0).unwrap();
 
         let set_target = SetTarget {

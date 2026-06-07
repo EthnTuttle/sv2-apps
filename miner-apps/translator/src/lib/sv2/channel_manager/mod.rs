@@ -172,6 +172,8 @@ pub struct ChannelManager {
     /// Required to show or not show hashrate on monitoring.
     #[cfg(feature = "monitoring")]
     pub(crate) report_hashrate: bool,
+    /// Developer mode: skip share validation and generate unique hashes.
+    pub(crate) developer_mode: bool,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -307,7 +309,13 @@ impl ChannelManager {
             mode: tproxy_mode,
             #[cfg(feature = "monitoring")]
             report_hashrate,
+            developer_mode: false,
         }
+    }
+
+    /// Enable or disable developer mode (skips share validation).
+    pub fn set_developer_mode(&mut self, enabled: bool) {
+        self.developer_mode = enabled;
     }
 
     /// Spawns and runs the main channel manager task loop.
@@ -598,50 +606,42 @@ impl ChannelManager {
                         .unwrap();
                     m.channel_id = upstream_extended_channel_id;
 
-                    let value = self
-                        .extended_channels
-                        .get_mut(&AGGREGATED_CHANNEL_ID)
-                        .map(|mut aggregated_channel| aggregated_channel.validate_share(m.clone()));
-                    if let Some(Ok(_result)) = value {
-                        info!(
-                            "SubmitSharesExtended: valid share, forwarding it to upstream | channel_id: {}, sequence_number: {} ☑️",
+                    if self.developer_mode {
+                        // Developer mode: skip validation, accept all shares
+                        debug!(
+                            "Developer mode: bypassing share validation for channel_id: {}, sequence_number: {}",
                             upstream_extended_channel_id, m.sequence_number
                         );
-
-                        // In aggregated mode, use a single sequence counter for all valid shares
                         m.sequence_number =
                             self.next_share_sequence_number(upstream_extended_channel_id);
                     } else {
-                        return Ok(());
+                        let value = self
+                            .extended_channels
+                            .get_mut(&AGGREGATED_CHANNEL_ID)
+                            .map(|mut aggregated_channel| aggregated_channel.validate_share(m.clone()));
+                        if let Some(Ok(_result)) = value {
+                            info!(
+                                "SubmitSharesExtended: valid share, forwarding it to upstream | channel_id: {}, sequence_number: {} ☑️",
+                                upstream_extended_channel_id, m.sequence_number
+                            );
+
+                            // In aggregated mode, use a single sequence counter for all valid shares
+                            m.sequence_number =
+                                self.next_share_sequence_number(upstream_extended_channel_id);
+                        } else {
+                            return Ok(());
+                        }
                     }
                 } else {
-                    let value = self
-                        .extended_channels
-                        .get_mut(&m.channel_id)
-                        .map(|mut extended_channel| extended_channel.validate_share(m.clone()));
-                    if let Some(Ok(_result)) = value {
-                        info!(
-                            "SubmitSharesExtended: valid share, forwarding it to upstream | channel_id: {}, sequence_number: {} ☑️",
+                    if self.developer_mode {
+                        // Developer mode: skip validation, accept all shares
+                        debug!(
+                            "Developer mode: bypassing share validation for channel_id: {}, sequence_number: {}",
                             m.channel_id, m.sequence_number
                         );
-                        // In non-aggregated mode, each downstream channel has its own sequence
-                        // counter
                         m.sequence_number = self.next_share_sequence_number(m.channel_id);
 
-                        // Rebuild the share extranonce by stripping the
-                        // upstream-owned leading bytes so that (translator
-                        // prefix + miner extranonce) matches the rollable
-                        // size the upstream expects. The channel's prefix
-                        // carries its own `upstream_prefix_len` (recorded
-                        // at allocation time) when it was minted by a
-                        // local allocator, so no per-channel allocator
-                        // needs to be kept alive on the hot share path.
-                        //
-                        // `None` from `upstream_prefix_len()` means the
-                        // prefix was built from wire bytes — i.e. the
-                        // zero-slack open path where upstream granted
-                        // exactly the rollable size we asked for and no
-                        // rewriting is needed.
+                        // Still need to rewrite extranonce in non-aggregated mode
                         let layout = self.extended_channels.get(&m.channel_id).and_then(|c| {
                             c.upstream_prefix_len()
                                 .map(|n| (n as usize, c.get_extranonce_prefix().to_vec()))
@@ -655,7 +655,48 @@ impl ChannelManager {
                                 new_extranonce.try_into().map_err(TproxyError::shutdown)?;
                         }
                     } else {
-                        return Ok(());
+                        let value = self
+                            .extended_channels
+                            .get_mut(&m.channel_id)
+                            .map(|mut extended_channel| extended_channel.validate_share(m.clone()));
+                        if let Some(Ok(_result)) = value {
+                            info!(
+                                "SubmitSharesExtended: valid share, forwarding it to upstream | channel_id: {}, sequence_number: {} ☑️",
+                                m.channel_id, m.sequence_number
+                            );
+                            // In non-aggregated mode, each downstream channel has its own sequence
+                            // counter
+                            m.sequence_number = self.next_share_sequence_number(m.channel_id);
+
+                            // Rebuild the share extranonce by stripping the
+                            // upstream-owned leading bytes so that (translator
+                            // prefix + miner extranonce) matches the rollable
+                            // size the upstream expects. The channel's prefix
+                            // carries its own `upstream_prefix_len` (recorded
+                            // at allocation time) when it was minted by a
+                            // local allocator, so no per-channel allocator
+                            // needs to be kept alive on the hot share path.
+                            //
+                            // `None` from `upstream_prefix_len()` means the
+                            // prefix was built from wire bytes — i.e. the
+                            // zero-slack open path where upstream granted
+                            // exactly the rollable size we asked for and no
+                            // rewriting is needed.
+                            let layout = self.extended_channels.get(&m.channel_id).and_then(|c| {
+                                c.upstream_prefix_len()
+                                    .map(|n| (n as usize, c.get_extranonce_prefix().to_vec()))
+                            });
+                            if let Some((upstream_prefix_len, downstream_extranonce_prefix)) = layout {
+                                let translator_prefix =
+                                    &downstream_extranonce_prefix[upstream_prefix_len..];
+                                let mut new_extranonce = translator_prefix.to_vec();
+                                new_extranonce.extend_from_slice(m.extranonce.as_ref());
+                                m.extranonce =
+                                    new_extranonce.try_into().map_err(TproxyError::shutdown)?;
+                            }
+                        } else {
+                            return Ok(());
+                        }
                     }
                 }
 

@@ -147,6 +147,27 @@ impl IsServer<'static> for Sv1Server {
             .get(&channel_id)
             .and_then(|jobs| find_job(jobs.as_ref()));
 
+        // In developer mode, fall back to the most recent valid job if exact match not found.
+        // Simulated miners (mujina with --force-rate) use fake job_ids.
+        #[cfg(feature = "developer_mode")]
+        let job = job.or_else(|| {
+            if self.config.downstream_difficulty_config.is_developer_mode() {
+                let fallback = self
+                    .valid_sv1_jobs
+                    .get(&channel_id)
+                    .and_then(|jobs| jobs.last().cloned());
+                if fallback.is_some() {
+                    debug!(
+                        "Developer mode: job_id {} not found, using fallback job for channel {}",
+                        job_id, channel_id
+                    );
+                }
+                fallback
+            } else {
+                None
+            }
+        });
+
         let Some(job) = job else {
             return Ok(false);
         };
@@ -168,6 +189,23 @@ impl IsServer<'static> for Sv1Server {
                 channel_id
             );
 
+            // In developer mode, skip SV1 share validation (simulated miners don't produce valid PoW)
+            #[cfg(feature = "developer_mode")]
+            let is_valid = if self.config.downstream_difficulty_config.is_developer_mode() {
+                debug!("Developer mode: skipping SV1 share validation for channel {}", channel_id);
+                true
+            } else {
+                validate_sv1_share(
+                    request,
+                    data.target,
+                    data.extranonce1.clone().into(),
+                    data.version_rolling_mask.clone(),
+                    job,
+                )
+                .unwrap_or(false)
+            };
+
+            #[cfg(not(feature = "developer_mode"))]
             let is_valid = validate_sv1_share(
                 request,
                 data.target,

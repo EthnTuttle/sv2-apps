@@ -643,6 +643,16 @@ impl Sv1Server {
                         error!("Down: Failed to handle handshake completion: {:?}", e);
                         return Err(TproxyError::disconnect(e, downstream_id));
                     }
+
+                    // Send RegisterChannelPubkey if channel is already open and hpub is present
+                    let (channel_id, authorize_name) = downstream
+                        .downstream_data
+                        .super_safe_lock(|d| (d.channel_id, d.authorized_worker_name.clone()));
+                    if let Some(channel_id) = channel_id {
+                        if let Some(pubkey) = ehash_core::parse_hpub_from_username(&authorize_name) {
+                            self.send_register_channel_pubkey(channel_id, &pubkey).await;
+                        }
+                    }
                 }
             }
             Ok(None) => {
@@ -935,12 +945,12 @@ impl Sv1Server {
                         })?;
                     }
 
-                    // If the downstream has an hpub in user_identity, send RegisterChannelPubkey
-                    let user_identity = downstream
+                    // If the downstream has an hpub in their authorize username, send RegisterChannelPubkey
+                    let authorize_name = downstream
                         .downstream_data
-                        .super_safe_lock(|d| d.user_identity.clone());
+                        .super_safe_lock(|d| d.authorized_worker_name.clone());
                     if let Some(pubkey) =
-                        ehash_core::parse_hpub_from_username(&user_identity)
+                        ehash_core::parse_hpub_from_username(&authorize_name)
                     {
                         self.send_register_channel_pubkey(m.channel_id, &pubkey)
                             .await;

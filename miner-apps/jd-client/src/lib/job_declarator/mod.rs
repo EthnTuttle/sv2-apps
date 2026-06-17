@@ -408,17 +408,20 @@ impl JobDeclarator {
 
 /// Build the [`Sv2Target`] for the JDC→JDS dial. With `iroh-transport`
 /// disabled, always a `Sv2Target::Tcp`. With it enabled, returns
-/// `Sv2Target::Iroh` when the upstream's `prefer_transport = "iroh"` (and a
-/// NodeId is set); otherwise `Sv2Target::Tcp`.
+/// `Sv2Target::Tcp` (outbound iroh dial is Phase 4b, not yet wired).
 #[cfg(feature = "iroh-transport")]
-fn build_jds_target(addr: SocketAddr, upstream_entry: &UpstreamEntry) -> Sv2Target {
-    crate::transport::build_jds_target(
+fn build_jds_target(
+    addr: SocketAddr,
+    upstream_entry: &UpstreamEntry,
+) -> stratum_apps::network_helpers::transport::Sv2Target {
+    // Phase 4b (outbound iroh connectors) not yet wired; always use TCP.
+    let _ = &upstream_entry.iroh_jds_node_id;
+    let _ = &upstream_entry.iroh_relay_url;
+    let _ = upstream_entry.prefer_transport;
+    stratum_apps::network_helpers::transport::Sv2Target::Tcp {
         addr,
-        upstream_entry.authority_pubkey,
-        upstream_entry.iroh_jds_node_id.as_deref(),
-        upstream_entry.iroh_relay_url.as_deref(),
-        upstream_entry.prefer_transport,
-    )
+        authority_pubkey: Some(upstream_entry.authority_pubkey),
+    }
 }
 
 #[cfg(not(feature = "iroh-transport"))]

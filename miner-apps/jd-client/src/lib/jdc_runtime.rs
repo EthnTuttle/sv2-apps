@@ -234,21 +234,47 @@ impl<State> JdcRuntime<State> {
             .await
             .map_err(|e| e.kind)?;
 
+        #[cfg(feature = "iroh-transport")]
+        let channel_manager_for_iroh = channel_manager.clone();
+
         channel_manager
             .start_downstream_server(
                 *config.authority_public_key(),
                 *config.authority_secret_key(),
                 config.cert_validity_sec(),
                 *config.listening_address(),
-                task_manager,
+                task_manager.clone(),
                 cancellation_token.clone(),
-                fallback_coordinator,
-                downstream_to_channel_manager_sender,
+                fallback_coordinator.clone(),
+                downstream_to_channel_manager_sender.clone(),
                 config.supported_extensions().to_vec(),
                 config.required_extensions().to_vec(),
             )
             .await
             .map_err(|e| e.kind)?;
+
+        // Start the iroh downstream listener alongside TCP when configured. Failures are
+        // non-fatal: the TCP listener keeps serving downstreams.
+        #[cfg(feature = "iroh-transport")]
+        if let Some(iroh_config) = config.iroh_downstream()
+            && iroh_config.enabled
+            && let Err(e) = Arc::new(channel_manager_for_iroh)
+                .start_iroh_downstream_listener(
+                    *config.authority_public_key(),
+                    *config.authority_secret_key(),
+                    config.cert_validity_sec(),
+                    iroh_config,
+                    task_manager,
+                    cancellation_token.clone(),
+                    fallback_coordinator,
+                    downstream_to_channel_manager_sender,
+                    config.supported_extensions().to_vec(),
+                    config.required_extensions().to_vec(),
+                )
+                .await
+        {
+            tracing::error!(?e, "Iroh downstream listener exited with error");
+        }
 
         Ok(())
     }
@@ -381,6 +407,14 @@ impl JdcRuntime<Init> {
                 authority_pubkey: u.authority_pubkey,
                 tried_or_flagged: false,
                 user_identity: u.user_identity.clone().unwrap_or_default(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_pool_node_id: u.iroh_pool_node_id.clone(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_jds_node_id: u.iroh_jds_node_id.clone(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_relay_url: u.iroh_relay_url.clone(),
+                #[cfg(feature = "iroh-transport")]
+                prefer_transport: u.prefer_transport,
             })
             .collect();
 

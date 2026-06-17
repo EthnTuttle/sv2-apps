@@ -85,7 +85,7 @@ impl TranslatorSv2 {
     pub async fn start(&self) -> Result<(), TproxyErrorKind> {
         info!("Starting Translator Proxy...");
 
-        let runtime = match TranslatorRuntime::<Init>::new(self.clone()) {
+        let runtime = match TranslatorRuntime::<Init>::new(self.clone()).await {
             Ok(runtime) => runtime,
             Err(e) => {
                 self.mark_stopped();

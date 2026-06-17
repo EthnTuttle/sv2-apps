@@ -11,7 +11,12 @@ use stratum_apps::{
     payout::PayoutMode,
     stratum_core::parsers_sv2::MiningOwned,
     task_manager::TaskManager,
-    utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
+    network_helpers::transport::{CompositeSv2Connector, Sv2Connector},
+    utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, Message, OutboundFrame},
+};
+#[cfg(feature = "iroh-transport")]
+use stratum_apps::network_helpers::iroh::{
+    alpn::SV2_POOL_ALPN, connector::IrohSv2Connector, endpoint::build_endpoint,
 };
 use tracing::{debug, error, info, warn};
 
@@ -44,6 +49,9 @@ pub(super) struct TranslatorRuntime<State> {
     task_manager: Arc<TaskManager>,
     translator: TranslatorSv2,
     upstream_addresses: Vec<UpstreamEntry>,
+    /// Shared outbound dialer (TCP, plus iroh when configured); built once and reused for
+    /// every upstream dial, including fallback reconnects.
+    connector: Arc<dyn Sv2Connector<Message> + Send + Sync>,
     listen_addr: SocketAddr,
     state: State,
 }
@@ -103,6 +111,7 @@ impl<State> TranslatorRuntime<State> {
             task_manager: self.task_manager,
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
+            connector: self.connector,
             listen_addr: self.listen_addr,
             state: Failed,
         }
@@ -165,7 +174,7 @@ impl<State> TranslatorRuntime<State> {
 }
 
 impl TranslatorRuntime<Init> {
-    pub(super) fn new(translator: TranslatorSv2) -> Result<Self, TproxyErrorKind> {
+    pub(super) async fn new(translator: TranslatorSv2) -> Result<Self, TproxyErrorKind> {
         let tproxy_mode = TproxyMode::from(translator.config.aggregate_channels);
 
         let downstream_addr_ip = translator
@@ -186,8 +195,21 @@ impl TranslatorRuntime<Init> {
                 authority_pubkey: u.authority_pubkey,
                 tried_or_flagged: false,
                 user_identity: u.user_identity.clone(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_node_id: u.iroh_node_id.clone(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_relay_url: u.iroh_relay_url.clone(),
+                #[cfg(feature = "iroh-transport")]
+                prefer_transport: u.prefer_transport,
             })
             .collect();
+
+        // Build the shared outbound dialer once. With `iroh-transport` off this is a thin
+        // TCP-only wrapper; with the feature on and an `[iroh]` section configured, it also
+        // owns an iroh `Endpoint` that all upstream dials reuse.
+        let connector = build_connector(&translator.config).await.inspect_err(|e| {
+            error!("Failed to build outbound connector: {e:?}");
+        })?;
 
         Ok(TranslatorRuntime {
             tproxy_mode,
@@ -195,6 +217,7 @@ impl TranslatorRuntime<Init> {
             task_manager: Arc::new(TaskManager::new()),
             translator,
             upstream_addresses,
+            connector,
             listen_addr,
             state: Init,
         })
@@ -229,6 +252,7 @@ impl TranslatorRuntime<Init> {
             task_manager: self.task_manager,
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
+            connector: self.connector,
             listen_addr: self.listen_addr,
             state: IoReady {
                 io: Io {
@@ -270,6 +294,7 @@ impl TranslatorRuntime<IoReady> {
             task_manager: self.task_manager,
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
+            connector: self.connector,
             listen_addr: self.listen_addr,
             state: ChannelManagerReady {
                 io: self.state.io,
@@ -295,6 +320,7 @@ impl TranslatorRuntime<ChannelManagerReady> {
             task_manager: self.task_manager,
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
+            connector: self.connector,
             listen_addr: self.listen_addr,
             state: Sv1ServerReady {
                 io: self.state.io,
@@ -319,6 +345,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
             task_manager: self.task_manager,
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
+            connector: self.connector,
             listen_addr: self.listen_addr,
             state: UpstreamReady {
                 sv1_server: self.state.sv1_server,
@@ -413,6 +440,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
     ) -> Result<(), TproxyError<crate::error::Upstream>> {
         let upstream = Upstream::new(
             upstream_addr,
+            self.connector.clone(),
             self.state.io.upstream_to_channel_manager_sender.clone(),
             self.state.io.channel_manager_to_upstream_receiver.clone(),
             self.translator.cancellation_token.clone(),
@@ -477,6 +505,7 @@ impl TranslatorRuntime<UpstreamReady> {
             task_manager: self.task_manager,
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
+            connector: self.connector,
             listen_addr: self.listen_addr,
             state: Running,
         })
@@ -583,6 +612,7 @@ impl TranslatorRuntime<Running> {
             task_manager: self.task_manager,
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
+            connector: self.connector,
             listen_addr: self.listen_addr,
             state: Init,
         }
@@ -590,4 +620,56 @@ impl TranslatorRuntime<Running> {
         .bootstrap_channel_manager()
         .bootstrap_sv1_server()
     }
+}
+
+/// Build the translator's outbound dialer.
+///
+/// With `iroh-transport` off this is always a TCP-only
+/// [`CompositeSv2Connector::tcp_only`]. With the feature on, if the
+/// translator's `[iroh]` config block is present we additionally build an
+/// iroh [`Endpoint`](iroh::Endpoint) and wrap it in an [`IrohSv2Connector`]
+/// (registered with [`SV2_POOL_ALPN`] because the translator dials pools).
+async fn build_connector(
+    config: &crate::config::TranslatorConfig,
+) -> Result<Arc<dyn Sv2Connector<Message> + Send + Sync>, TproxyErrorKind> {
+    #[cfg(feature = "iroh-transport")]
+    {
+        if let Some(iroh_cfg) = config.iroh() {
+            info!("[iroh-transport] resolving translator iroh connector config");
+            let mut resolved = iroh_cfg.resolve().map_err(|e| {
+                error!(error = ?e, "Failed to resolve translator iroh config: {e}");
+                TproxyErrorKind::CouldNotInitiateSystem
+            })?;
+
+            // Translator dials a pool -- register SV2_POOL_ALPN so the
+            // QUIC handshake matches what the pool's listener accepts.
+            resolved.endpoint_config.alpns = vec![SV2_POOL_ALPN.to_vec()];
+
+            let endpoint = build_endpoint(&resolved.endpoint_config)
+                .await
+                .map_err(|e| {
+                    error!(error = ?e, "Failed to build iroh endpoint: {e}");
+                    TproxyErrorKind::CouldNotInitiateSystem
+                })?;
+
+            info!(
+                listen_address = %resolved.endpoint_config.listen_address,
+                "[iroh-transport] translator iroh endpoint bound for outbound dials"
+            );
+
+            let iroh_connector = IrohSv2Connector::new(
+                endpoint,
+                resolved.connection_overrides,
+                SV2_POOL_ALPN,
+                resolved.per_request_timeout,
+            );
+
+            return Ok(Arc::new(CompositeSv2Connector::new(iroh_connector)));
+        }
+    }
+
+    // No iroh config (or feature disabled) -- TCP-only composite. We still
+    // route through `CompositeSv2Connector` so the dial site is uniform.
+    let _ = config;
+    Ok(Arc::new(CompositeSv2Connector::tcp_only()))
 }

@@ -4,29 +4,40 @@ use async_channel::{Receiver, Sender};
 use stratum_apps::{
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
-    network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
+    network_helpers::transport::ConnPair,
     task_manager::TaskManager,
     utils::types::{InboundFrame, OutboundFrame},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, error, trace, warn};
 
+/// Bridges a transport-agnostic [`ConnPair`] into the per-upstream
+/// frame channels that the rest of the translator consumes.
+///
+/// Replaces the legacy `NoiseTcpReadHalf` / `NoiseTcpWriteHalf` reader/writer
+/// pair. The Noise reader/writer themselves now live inside the
+/// transport-specific connection (`Connection::new` for TCP or
+/// `IrohConnection` for iroh -- both spawned by the connector that produced
+/// the [`ConnPair`]). This bridge only translates between
+/// the transport's frame channels and the upstream-handler channels, while preserving the original fallback /
+/// cancellation semantics.
 #[cfg_attr(not(test), hotpath::measure)]
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_io_tasks(
     task_manager: Arc<TaskManager>,
-    mut reader: NoiseTcpReadHalf,
-    mut writer: NoiseTcpWriteHalf,
+    conn_pair: ConnPair,
     outbound_rx: Receiver<OutboundFrame>,
     inbound_tx: Sender<InboundFrame>,
     cancellation_token: CancellationToken,
     fallback_coordinator: FallbackCoordinator,
 ) {
+    let (transport_rx, transport_tx) = conn_pair;
     let caller = std::panic::Location::caller();
     let inbound_tx_clone = inbound_tx.clone();
     let outbound_rx_clone = outbound_rx.clone();
 
+    // Reader bridge: transport_rx -> inbound_tx (Sv2 only, drop handshake).
     {
         let cancellation_token_clone = cancellation_token.clone();
         let fallback_coordinator_clone = fallback_coordinator.clone();
@@ -39,7 +50,7 @@ pub fn spawn_io_tasks(
                 // get the cancellation token that signals fallback
                 let fallback_token = fallback_coordinator_clone.token();
 
-                trace!("Reader task started");
+                trace!("Reader bridge task started");
                 loop {
                     tokio::select! {
                         biased;
@@ -53,7 +64,7 @@ pub fn spawn_io_tasks(
                             inbound_tx.close();
                             break;
                         }
-                        res = reader.read_frame() => {
+                        res = transport_rx.recv() => {
                             match res {
                                 Ok(sv2_frame) => {
                                     trace!("Received inbound frame");
@@ -64,7 +75,7 @@ pub fn spawn_io_tasks(
                                     }
                                 }
                                 Err(e) => {
-                                    error!(error=?e, "Reader error");
+                                    warn!(error=?e, "Reader bridge: transport receiver closed");
                                     inbound_tx.close();
                                     break;
                                 }
@@ -79,15 +90,16 @@ pub fn spawn_io_tasks(
 
                 // signal fallback coordinator that this task has completed its cleanup
                 fallback_handler.done();
-                warn!("Reader task exited.");
+                warn!("Reader bridge task exited.");
             }
             .instrument(tracing::trace_span!(
-                "reader_task",
+                "reader_bridge_task",
                 spawned_at = %format!("{}:{}", caller.file(), caller.line())
             )),
         );
     }
 
+    // Writer bridge: outbound_rx -> transport_tx .
     {
         let fallback_coordinator_clone = fallback_coordinator.clone();
         task_manager.spawn(
@@ -99,7 +111,7 @@ pub fn spawn_io_tasks(
                 // get the cancellation token that signals fallback
                 let fallback_token = fallback_coordinator_clone.token();
 
-                trace!("Writer task started");
+                trace!("Writer bridge task started");
                 loop {
                     tokio::select! {
                         biased;
@@ -117,15 +129,15 @@ pub fn spawn_io_tasks(
                             match res {
                                 Ok(frame) => {
                                     trace!("Sending outbound frame");
-                                    if let Err(e) = writer.write_frame(frame).await {
-                                        error!(error=?e, "Writer error");
+                                    if let Err(e) = transport_tx.send(frame).await {
+                                        error!(error=?e, "Writer bridge: transport send failed");
                                         outbound_rx.close_and_drain();
                                         break;
                                     }
                                 }
                                 Err(_) => {
                                     outbound_rx.close_and_drain();
-                                    warn!("Outbound channel closed");
+                                    warn!("Writer bridge: outbound channel closed");
                                     break;
                                 }
                             }
@@ -134,15 +146,17 @@ pub fn spawn_io_tasks(
                 }
                 outbound_rx.close_and_drain();
                 inbound_tx_clone.close();
+                transport_tx.close();
                 drop(outbound_rx);
                 drop(inbound_tx_clone);
+                drop(transport_tx);
 
                 // signal fallback coordinator that this task has completed its cleanup
                 fallback_handler.done();
-                warn!("Writer task exited.");
+                warn!("Writer bridge task exited.");
             }
             .instrument(tracing::trace_span!(
-                "writer_task",
+                "writer_bridge_task",
                 spawned_at = %format!("{}:{}", caller.file(), caller.line())
             )),
         );

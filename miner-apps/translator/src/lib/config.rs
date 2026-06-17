@@ -21,6 +21,8 @@ use stratum_apps::{
     payout::{MissingMinerPayoutMode, PayoutMode, PayoutModeError},
     utils::types::{Hashrate, SharesPerMinute},
 };
+#[cfg(feature = "iroh-transport")]
+use stratum_apps::network_helpers::transport::PreferTransport;
 
 /// Configuration for the Translator.
 #[derive(Debug, Deserialize, Clone)]
@@ -70,6 +72,12 @@ pub struct TranslatorConfig {
     monitoring_cache_refresh_secs: Option<u64>,
     #[serde(default)]
     miner_telemetry: MinerTelemetryConfig,
+    /// Optional iroh transport configuration. When present, the translator
+    /// builds an iroh [`Endpoint`](iroh::Endpoint) at startup and uses it to
+    /// dial upstreams whose `[[upstreams]]` entry has `prefer_transport = "iroh"`.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    pub iroh: Option<stratum_apps::network_helpers::iroh::IrohRoleConfig>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -123,6 +131,12 @@ impl Upstream {
             port,
             authority_pubkey,
             user_identity,
+            #[cfg(feature = "iroh-transport")]
+            iroh_node_id: None,
+            #[cfg(feature = "iroh-transport")]
+            iroh_relay_url: None,
+            #[cfg(feature = "iroh-transport")]
+            prefer_transport: PreferTransport::default(),
         }
     }
 }
@@ -165,7 +179,16 @@ impl TranslatorConfig {
             monitoring_address,
             monitoring_cache_refresh_secs,
             miner_telemetry: MinerTelemetryConfig::default(),
+            #[cfg(feature = "iroh-transport")]
+            iroh: None,
         }
+    }
+
+    /// Returns the optional iroh transport configuration. `None` when the
+    /// `[iroh]` block is absent from the TOML config -- TCP-only behavior.
+    #[cfg(feature = "iroh-transport")]
+    pub fn iroh(&self) -> Option<&stratum_apps::network_helpers::iroh::IrohRoleConfig> {
+        self.iroh.as_ref()
     }
 
     /// Returns the monitoring server bind address (if enabled)

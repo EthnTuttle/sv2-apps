@@ -12,6 +12,31 @@ use stratum_apps::{
     utils::types::{SharesBatchSize, SharesPerMinute},
 };
 
+/// Iroh downstream listener configuration.
+///
+/// When present in the JDC config's `[iroh]` section, the JDC will accept
+/// downstream SV2 connections over iroh QUIC in addition to TCP.
+#[cfg(feature = "iroh-transport")]
+#[derive(Debug, Deserialize, Clone)]
+pub struct IrohDownstreamConfig {
+    /// Whether the iroh downstream listener is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path to a 32-byte Ed25519 secret key file. Auto-generated if missing.
+    pub secret_key_path: Option<PathBuf>,
+    /// Enable BitTorrent mainline DHT discovery (default: true).
+    #[serde(default = "default_true")]
+    pub discovery_dht: bool,
+    /// Enable mDNS local network discovery (default: true).
+    #[serde(default = "default_true")]
+    pub discovery_local: bool,
+}
+
+#[cfg(feature = "iroh-transport")]
+fn default_true() -> bool {
+    true
+}
+
 /// ehash-mint connection configuration.
 #[derive(Debug, Deserialize, Clone)]
 pub struct EhashMintConfig {
@@ -141,6 +166,12 @@ pub struct JobDeclaratorClientConfig {
     /// Interval in minutes between developer mode warnings (default: 5).
     #[serde(default = "default_developer_mode_warning_interval_mins")]
     developer_mode_warning_interval_mins: u64,
+    /// Optional iroh transport configuration for the downstream listener.
+    /// When present and `enabled = true`, the JDC accepts SV2 connections
+    /// over iroh QUIC alongside its TCP listener.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    iroh: Option<IrohDownstreamConfig>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -211,6 +242,8 @@ impl JobDeclaratorClientConfig {
             ehash_mint: EhashMintConfig::default(),
             developer_mode: false,
             developer_mode_warning_interval_mins: default_developer_mode_warning_interval_mins(),
+            #[cfg(feature = "iroh-transport")]
+            iroh: None,
         }
     }
 
@@ -351,6 +384,12 @@ impl JobDeclaratorClientConfig {
     /// Returns the developer mode warning interval in minutes.
     pub fn developer_mode_warning_interval_mins(&self) -> u64 {
         self.developer_mode_warning_interval_mins
+    }
+
+    /// Returns the iroh downstream listener configuration (if present).
+    #[cfg(feature = "iroh-transport")]
+    pub fn iroh_downstream(&self) -> Option<&IrohDownstreamConfig> {
+        self.iroh.as_ref()
     }
 }
 
@@ -493,6 +532,14 @@ impl Upstream {
             jds_address: Some(jds_address),
             jds_port: Some(jds_port),
             user_identity: Some(user_identity),
+            #[cfg(feature = "iroh-transport")]
+            iroh_pool_node_id: None,
+            #[cfg(feature = "iroh-transport")]
+            iroh_jds_node_id: None,
+            #[cfg(feature = "iroh-transport")]
+            iroh_relay_url: None,
+            #[cfg(feature = "iroh-transport")]
+            prefer_transport: PreferTransport::default(),
         }
     }
 }

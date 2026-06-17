@@ -363,6 +363,14 @@ impl JobDeclaratorClient {
                 authority_pubkey: u.authority_pubkey,
                 tried_or_flagged: false,
                 user_identity: u.user_identity.clone().unwrap_or_default(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_pool_node_id: u.iroh_pool_node_id.clone(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_jds_node_id: u.iroh_jds_node_id.clone(),
+                #[cfg(feature = "iroh-transport")]
+                iroh_relay_url: u.iroh_relay_url.clone(),
+                #[cfg(feature = "iroh-transport")]
+                prefer_transport: u.prefer_transport,
             })
             .collect();
 
@@ -504,6 +512,8 @@ impl JobDeclaratorClient {
             let cancellation_token = self.cancellation_token.clone();
             let task_manager = task_manager.clone();
             let fallback_coordinator = fallback_coordinator.clone();
+            #[cfg(feature = "iroh-transport")]
+            let channel_manager_for_iroh = initial_channel_manager.clone();
             async move {
                 if let Err(e) = initial_channel_manager
                     .start_downstream_server(
@@ -511,10 +521,10 @@ impl JobDeclaratorClient {
                         *config.authority_secret_key(),
                         config.cert_validity_sec(),
                         *config.listening_address(),
-                        task_manager,
+                        task_manager.clone(),
                         cancellation_token.clone(),
-                        fallback_coordinator,
-                        downstream_to_channel_manager_sender,
+                        fallback_coordinator.clone(),
+                        downstream_to_channel_manager_sender.clone(),
                         config.supported_extensions().to_vec(),
                         config.required_extensions().to_vec(),
                     )
@@ -522,6 +532,34 @@ impl JobDeclaratorClient {
                 {
                     tracing::error!(?e, "Downstream server task exited with error");
                     cancellation_token.cancel();
+                }
+
+                // Start iroh downstream listener if configured
+                #[cfg(feature = "iroh-transport")]
+                {
+                    if let Some(iroh_config) = config.iroh_downstream() {
+                        if iroh_config.enabled {
+                            let cm_arc = std::sync::Arc::new(channel_manager_for_iroh);
+                            if let Err(e) = cm_arc
+                                .start_iroh_downstream_listener(
+                                    *config.authority_public_key(),
+                                    *config.authority_secret_key(),
+                                    config.cert_validity_sec(),
+                                    iroh_config,
+                                    task_manager,
+                                    cancellation_token.clone(),
+                                    fallback_coordinator,
+                                    downstream_to_channel_manager_sender,
+                                    config.supported_extensions().to_vec(),
+                                    config.required_extensions().to_vec(),
+                                )
+                                .await
+                            {
+                                tracing::error!(?e, "Iroh downstream listener exited with error");
+                                // Non-fatal: TCP listener still works
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -714,6 +752,8 @@ impl JobDeclaratorClient {
                         let cancellation_token = self.cancellation_token.clone();
                         let task_manager = task_manager.clone();
                         let fallback_coordinator = fallback_coordinator.clone();
+                        #[cfg(feature = "iroh-transport")]
+                        let channel_manager_for_iroh = channel_manager.clone();
                         async move {
                             if let Err(e) = channel_manager
                                 .start_downstream_server(
@@ -721,10 +761,10 @@ impl JobDeclaratorClient {
                                     *config.authority_secret_key(),
                                     config.cert_validity_sec(),
                                     *config.listening_address(),
-                                    task_manager,
+                                    task_manager.clone(),
                                     cancellation_token.clone(),
-                                    fallback_coordinator,
-                                    downstream_to_channel_manager_sender_new,
+                                    fallback_coordinator.clone(),
+                                    downstream_to_channel_manager_sender_new.clone(),
                                     config.supported_extensions().to_vec(),
                                     config.required_extensions().to_vec(),
                                 )
@@ -732,6 +772,33 @@ impl JobDeclaratorClient {
                                     tracing::error!(?e, "Downstream server task exited with error");
                                     cancellation_token.cancel();
                                 }
+
+                            // Start iroh downstream listener if configured (fallback path)
+                            #[cfg(feature = "iroh-transport")]
+                            {
+                                if let Some(iroh_config) = config.iroh_downstream() {
+                                    if iroh_config.enabled {
+                                        let cm_arc = std::sync::Arc::new(channel_manager_for_iroh);
+                                        if let Err(e) = cm_arc
+                                            .start_iroh_downstream_listener(
+                                                *config.authority_public_key(),
+                                                *config.authority_secret_key(),
+                                                config.cert_validity_sec(),
+                                                iroh_config,
+                                                task_manager,
+                                                cancellation_token.clone(),
+                                                fallback_coordinator,
+                                                downstream_to_channel_manager_sender_new,
+                                                config.supported_extensions().to_vec(),
+                                                config.required_extensions().to_vec(),
+                                            )
+                                            .await
+                                        {
+                                            tracing::error!(?e, "Iroh downstream listener exited with error (fallback)");
+                                        }
+                                    }
+                                }
+                            }
                         }
                     });
                 }

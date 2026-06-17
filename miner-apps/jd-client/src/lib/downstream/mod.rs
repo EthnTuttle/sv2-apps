@@ -216,6 +216,148 @@ impl Downstream {
         }
     }
 
+    /// Creates a new [`Downstream`] from a transport-agnostic channel pair.
+    ///
+    /// Used by the iroh downstream listener path where the Noise handshake is
+    /// already completed inside the QUIC bidi stream and the result is a
+    /// `ConnPair<Message>` (receiver + sender of `StandardEitherFrame`).
+    ///
+    /// The I/O bridge tasks convert between `StandardEitherFrame<Message>` (the
+    /// transport layer) and `Sv2Frame` (the downstream message loop).
+    #[cfg(feature = "iroh-transport")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_from_conn_pair(
+        downstream_id: DownstreamId,
+        channel_id_factory: AtomicU32,
+        group_channel: GroupChannel<'static, DefaultJobStore<ExtendedJob<'static>>>,
+        channel_manager_sender: Sender<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
+        channel_manager_receiver: Receiver<(Mining<'static>, Option<Vec<Tlv>>)>,
+        conn_pair: stratum_apps::network_helpers::transport::ConnPair<Message>,
+        cancellation_token: CancellationToken,
+        fallback_coordinator: FallbackCoordinator,
+        task_manager: Arc<TaskManager>,
+        supported_extensions: Vec<u16>,
+        required_extensions: Vec<u16>,
+        ehash_sender: Option<Sender<RegisterChannelPubkeyData>>,
+    ) -> Self {
+        use stratum_apps::stratum_core::codec_sv2::StandardEitherFrame;
+        use tracing::trace;
+
+        let (transport_rx, transport_tx) = conn_pair;
+        let (inbound_tx, inbound_rx) = unbounded::<Sv2Frame>();
+        let (outbound_tx, outbound_rx) = unbounded::<Sv2Frame>();
+
+        let downstream_cancellation_token = cancellation_token.child_token();
+
+        // Reader bridge: transport_rx (StandardEitherFrame) -> inbound_tx (Sv2Frame)
+        {
+            let cancellation_token = downstream_cancellation_token.clone();
+            let fallback_token = fallback_coordinator.token();
+            let inbound_tx = inbound_tx.clone();
+            let outbound_rx_drain = outbound_rx.clone();
+            task_manager.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation_token.cancelled() => {
+                            trace!("iroh downstream reader: shutdown");
+                            break;
+                        }
+                        _ = fallback_token.cancelled() => {
+                            trace!("iroh downstream reader: fallback");
+                            break;
+                        }
+                        res = transport_rx.recv() => {
+                            match res {
+                                Ok(StandardEitherFrame::Sv2(sv2_frame)) => {
+                                    if inbound_tx.send(sv2_frame).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(StandardEitherFrame::HandShake(_)) => {
+                                    warn!("iroh downstream reader: unexpected handshake frame");
+                                    break;
+                                }
+                                Err(_) => {
+                                    debug!("iroh downstream reader: transport closed");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                inbound_tx.close();
+                outbound_rx_drain.close();
+            });
+        }
+
+        // Writer bridge: outbound_rx (Sv2Frame) -> transport_tx (StandardEitherFrame)
+        {
+            let cancellation_token = downstream_cancellation_token.clone();
+            let fallback_token = fallback_coordinator.token();
+            let inbound_tx_close = inbound_tx;
+            task_manager.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation_token.cancelled() => {
+                            trace!("iroh downstream writer: shutdown");
+                            break;
+                        }
+                        _ = fallback_token.cancelled() => {
+                            trace!("iroh downstream writer: fallback");
+                            break;
+                        }
+                        res = outbound_rx.recv() => {
+                            match res {
+                                Ok(frame) => {
+                                    let either: StandardEitherFrame<Message> =
+                                        StandardEitherFrame::Sv2(frame);
+                                    if transport_tx.send(either).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    debug!("iroh downstream writer: outbound closed");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                outbound_rx.close();
+                inbound_tx_close.close();
+                transport_tx.close();
+            });
+        }
+
+        let downstream_io = DownstreamIo {
+            channel_manager_receiver,
+            channel_manager_sender,
+            downstream_sender: outbound_tx,
+            downstream_receiver: inbound_rx,
+            ehash_sender,
+        };
+
+        let downstream_data = Arc::new(Mutex::new(DownstreamData {
+            require_std_job: false,
+            extended_channels: HashMap::new(),
+            standard_channels: HashMap::new(),
+            group_channel,
+            channel_id_factory,
+            negotiated_extensions: vec![],
+            supported_extensions,
+            required_extensions,
+        }));
+
+        Downstream {
+            downstream_io,
+            downstream_data,
+            downstream_id,
+            downstream_cancellation_token,
+        }
+    }
+
     /// Starts the downstream loop.
     ///
     /// Responsibilities:

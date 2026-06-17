@@ -843,7 +843,190 @@ impl ChannelManager {
         Ok(())
     }
 
-    /// The central orchestrator of the Channel Manager.  
+    /// Starts an iroh downstream listener alongside the TCP listener.
+    ///
+    /// Accepts downstream SV2 connections over iroh QUIC transport. Each
+    /// accepted connection goes through the same Noise NX handshake and
+    /// downstream handling as TCP connections — the only difference is the
+    /// transport layer.
+    #[cfg(feature = "iroh-transport")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_iroh_downstream_listener(
+        self: Arc<Self>,
+        authority_public_key: Secp256k1PublicKey,
+        authority_secret_key: Secp256k1SecretKey,
+        cert_validity_sec: u64,
+        iroh_config: &crate::config::IrohDownstreamConfig,
+        task_manager: Arc<TaskManager>,
+        cancellation_token: CancellationToken,
+        fallback_coordinator: FallbackCoordinator,
+        channel_manager_sender: Sender<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
+        supported_extensions: Vec<u16>,
+        required_extensions: Vec<u16>,
+    ) -> JDCResult<(), error::ChannelManager> {
+        use std::time::Duration;
+        use stratum_apps::network_helpers::iroh::{
+            admission::AdmissionHandle,
+            alpn::SV2_JDC_ALPN,
+            endpoint::{build_endpoint, EndpointBuildConfig},
+            listener::IrohSv2Listener,
+            discovery::DiscoveryConfig,
+        };
+        use stratum_apps::network_helpers::transport::Sv2Listener;
+
+        let secret_key_path = iroh_config
+            .secret_key_path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("./jdc-iroh-secret.ed25519"));
+
+        let discovery = DiscoveryConfig {
+            dht_enable: iroh_config.discovery_dht,
+            local_enable: iroh_config.discovery_local,
+            relay_enable: true,
+            pkarr_publisher_enable: true,
+            pkarr_resolver_enable: true,
+            n0_discovery_enable: true,
+            relay_url: None,
+            connection_overrides: Default::default(),
+        };
+
+        let endpoint_config = EndpointBuildConfig {
+            listen_address: "0.0.0.0:0".parse().expect("valid addr"),
+            secret_key_path,
+            alpns: vec![SV2_JDC_ALPN.to_vec()],
+            discovery,
+            max_idle_timeout: Duration::from_secs(60),
+            keep_alive_interval: Duration::from_secs(30),
+        };
+
+        let endpoint = match build_endpoint(&endpoint_config).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                error!(error = ?e, "Failed to build iroh endpoint for downstream listener");
+                return Ok(()); // Non-fatal: TCP listener still works
+            }
+        };
+
+        let node_id = endpoint.id();
+        info!(
+            "[iroh-transport] JDC downstream iroh listener ready. NodeId: {}",
+            node_id
+        );
+        info!(
+            "[iroh-transport] Translators can connect via iroh using this NodeId"
+        );
+
+        let listener = IrohSv2Listener::new(
+            endpoint,
+            AdmissionHandle::open(),
+            authority_public_key,
+            authority_secret_key,
+            cert_validity_sec,
+            SV2_JDC_ALPN,
+            Duration::from_secs(30),
+        );
+
+        let this = self;
+        let fallback_token = fallback_coordinator.token();
+        let fallback_handler = fallback_coordinator.register();
+        let task_manager_clone = task_manager.clone();
+
+        task_manager.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => {
+                        info!("[iroh-transport] Downstream iroh listener: shutdown signal");
+                        break;
+                    }
+                    _ = fallback_token.cancelled() => {
+                        info!("[iroh-transport] Downstream iroh listener: fallback triggered");
+                        break;
+                    }
+                    res = listener.accept() => {
+                        match res {
+                            Ok((peer_identity, conn_pair)) => {
+                                let peer_node_id = peer_identity.iroh_node_id
+                                    .map(|id| id.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                info!(
+                                    peer_node_id = %peer_node_id,
+                                    "[iroh-transport] New downstream iroh connection"
+                                );
+
+                                let this = Arc::clone(&this);
+                                let cancellation_token_inner = cancellation_token.clone();
+                                let fallback_coordinator_inner = fallback_coordinator.clone();
+                                let channel_manager_sender_inner = channel_manager_sender.clone();
+                                let task_manager_inner = task_manager_clone.clone();
+                                let supported_extensions_inner = supported_extensions.clone();
+                                let required_extensions_inner = required_extensions.clone();
+
+                                task_manager_clone.spawn(async move {
+                                    let downstream_id = this.channel_manager_data
+                                        .super_safe_lock(|data| data.downstream_id_factory.fetch_add(1, Ordering::Relaxed));
+
+                                    let channel_id_factory = AtomicU32::new(1);
+                                    let group_channel_id = channel_id_factory.fetch_add(1, Ordering::SeqCst);
+
+                                    let group_channel = match this.bootstrap_group_channel(group_channel_id) {
+                                        Some(group_channel) => group_channel,
+                                        None => {
+                                            error!("[iroh-transport] Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
+                                            cancellation_token_inner.cancel();
+                                            return;
+                                        }
+                                    };
+
+                                    let (channel_manager_sender_downstream, channel_manager_receiver_downstream) = unbounded();
+
+                                    let downstream = Downstream::new_from_conn_pair(
+                                        downstream_id,
+                                        channel_id_factory,
+                                        group_channel,
+                                        channel_manager_sender_inner,
+                                        channel_manager_receiver_downstream,
+                                        conn_pair,
+                                        cancellation_token_inner.clone(),
+                                        fallback_coordinator_inner.clone(),
+                                        task_manager_inner.clone(),
+                                        supported_extensions_inner,
+                                        required_extensions_inner,
+                                        None, // ehash_sender - TODO: wire up from ChannelManager
+                                    );
+
+                                    this.channel_manager_io.downstream_sender.super_safe_lock(|map| map.insert(downstream_id, channel_manager_sender_downstream));
+
+                                    this.channel_manager_data.super_safe_lock(|data| {
+                                        data.downstream.insert(downstream_id, downstream.clone());
+                                    });
+
+                                    downstream
+                                        .start(
+                                            cancellation_token_inner,
+                                            fallback_coordinator_inner,
+                                            task_manager_inner,
+                                            move |downstream_id| this.remove_downstream(downstream_id)
+                                        )
+                                        .await;
+                                });
+                            }
+                            Err(e) => {
+                                // Non-fatal errors (e.g. admission denied, timeout) are
+                                // logged and we continue accepting.
+                                warn!(error = ?e, "[iroh-transport] Error accepting iroh downstream connection");
+                            }
+                        }
+                    }
+                }
+            }
+            info!("[iroh-transport] Downstream iroh listener: loop exited");
+            fallback_handler.done();
+        });
+        Ok(())
+    }
+
+    /// The central orchestrator of the Channel Manager.
     ///  
     /// Responsible for receiving messages from all subsystems, processing them,  
     /// and either forwarding them to the appropriate subsystem or updating  

@@ -414,20 +414,13 @@ impl Sv2Tp {
 fn build_tp_target(
     addr: std::net::SocketAddr,
     public_key: Option<Secp256k1PublicKey>,
-    iroh_cfg: Option<&TemplateProviderIrohConfig>,
-) -> Sv2Target {
-    match iroh_cfg {
-        Some(cfg) => crate::transport::build_tp_target(
-            addr,
-            public_key,
-            cfg.iroh_node_id.as_deref(),
-            cfg.iroh_relay_url.as_deref(),
-            cfg.prefer_transport,
-        ),
-        None => Sv2Target::Tcp {
-            addr,
-            authority_pubkey: public_key,
-        },
+    iroh_cfg: Option<&crate::config::TemplateProviderIrohConfig>,
+) -> stratum_apps::network_helpers::transport::Sv2Target {
+    // Phase 4b (outbound iroh connectors) not yet wired; always use TCP.
+    let _ = iroh_cfg;
+    stratum_apps::network_helpers::transport::Sv2Target::Tcp {
+        addr,
+        authority_pubkey: public_key,
     }
 }
 
@@ -435,8 +428,8 @@ fn build_tp_target(
 fn build_tp_target(
     addr: std::net::SocketAddr,
     public_key: Option<Secp256k1PublicKey>,
-) -> Sv2Target {
-    Sv2Target::Tcp {
+) -> stratum_apps::network_helpers::transport::Sv2Target {
+    stratum_apps::network_helpers::transport::Sv2Target::Tcp {
         addr,
         authority_pubkey: public_key,
     }

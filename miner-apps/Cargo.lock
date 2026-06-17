@@ -355,7 +355,6 @@ checksum = "32637268377fc7b10a8c6d51de3e7fba1ce5dd371a96e342b34e6078db558e7f"
 [[package]]
 name = "binary_sv2"
 version = "5.0.1"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
 dependencies = [
  "buffer_sv2",
  "derive_codec_sv2",
@@ -535,7 +534,6 @@ dependencies = [
 [[package]]
 name = "buffer_sv2"
 version = "3.0.1"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
 dependencies = [
  "aes-gcm",
 ]
@@ -670,13 +668,14 @@ dependencies = [
 [[package]]
 name = "channels_sv2"
 version = "6.0.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2050f2168c2dfe7f578f168cbdfec38cea3e70fd4cc3c97406319a227d840b17"
 dependencies = [
  "binary_sv2",
  "bitcoin",
- "mining_sv2",
+ "mining_sv2 10.0.0",
  "primitive-types",
- "template_distribution_sv2",
+ "template_distribution_sv2 5.1.0",
  "tracing",
 ]
 
@@ -767,7 +766,6 @@ dependencies = [
 [[package]]
 name = "codec_sv2"
 version = "5.0.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
 dependencies = [
  "binary_sv2",
  "buffer_sv2",
@@ -804,8 +802,16 @@ dependencies = [
 
 [[package]]
 name = "common_messages_sv2"
+version = "7.1.0"
+dependencies = [
+ "binary_sv2",
+]
+
+[[package]]
+name = "common_messages_sv2"
 version = "7.2.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09cec9c6d4a679e95778742f5a4c2b7d1012e7f7b2299382c77751f14b03406a"
 dependencies = [
  "binary_sv2",
 ]
@@ -834,7 +840,7 @@ dependencies = [
  "rust-ini",
  "serde",
  "serde_json",
- "toml",
+ "toml 0.8.23",
  "yaml-rust2",
 ]
 
@@ -1229,7 +1235,6 @@ dependencies = [
 [[package]]
 name = "derive_codec_sv2"
 version = "1.1.2"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
 
 [[package]]
 name = "derive_more"
@@ -1408,6 +1413,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ehash-core"
+version = "0.1.0"
+dependencies = [
+ "bech32",
+ "parsers_sv2 0.3.0",
+ "tracing",
+]
+
+[[package]]
+name = "ehash-sv2"
+version = "0.1.0"
+dependencies = [
+ "binary_sv2",
+ "framing_sv2",
+ "hex",
+ "parsers_sv2 0.3.0",
+]
+
+[[package]]
 name = "either"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1482,7 +1506,15 @@ checksum = "0206175f82b8d6bf6652ff7d71a1e27fd2e4efde587fd368662814d6ec1d9ce0"
 [[package]]
 name = "extensions_sv2"
 version = "0.1.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+dependencies = [
+ "binary_sv2",
+]
+
+[[package]]
+name = "extensions_sv2"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52676d4f06dcff3e023691931244c6502adc100c2071fd55e05086f9a984613f"
 dependencies = [
  "binary_sv2",
 ]
@@ -1567,7 +1599,6 @@ dependencies = [
 [[package]]
 name = "framing_sv2"
 version = "6.0.1"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
 dependencies = [
  "binary_sv2",
  "buffer_sv2",
@@ -1792,16 +1823,17 @@ dependencies = [
 [[package]]
 name = "handlers_sv2"
 version = "0.4.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ece351b3dd7d7337616b32462ed2192632cd0f28a775306f8bfbd644645bbc77"
 dependencies = [
  "binary_sv2",
- "common_messages_sv2",
- "extensions_sv2",
+ "common_messages_sv2 7.2.0",
+ "extensions_sv2 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "framing_sv2",
- "job_declaration_sv2",
- "mining_sv2",
- "parsers_sv2",
- "template_distribution_sv2",
+ "job_declaration_sv2 8.0.0",
+ "mining_sv2 10.0.0",
+ "parsers_sv2 0.4.0",
+ "template_distribution_sv2 5.1.0",
  "trait-variant",
 ]
 
@@ -2602,10 +2634,13 @@ dependencies = [
  "bitcoin_core_sv2",
  "clap",
  "config",
+ "ehash-core",
+ "ehash-sv2",
  "hex",
  "hotpath",
  "iroh",
  "serde",
+ "serde_json",
  "stratum-apps",
  "tokio",
  "tracing",
@@ -2687,8 +2722,16 @@ dependencies = [
 
 [[package]]
 name = "job_declaration_sv2"
-version = "7.1.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+version = "7.0.0"
+dependencies = [
+ "binary_sv2",
+]
+
+[[package]]
+name = "job_declaration_sv2"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24d760aae038f0e9043aee6f4b643202738bd8d8dd20a6676d11912a2440267c"
 dependencies = [
  "binary_sv2",
 ]
@@ -2864,8 +2907,16 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "mining_sv2"
+version = "9.0.0"
+dependencies = [
+ "binary_sv2",
+]
+
+[[package]]
+name = "mining_sv2"
 version = "10.0.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fea0f8e36ef24a871ef3553e06d0c2eb5a619a1b1e8b8aad223193295b2cbd4"
 dependencies = [
  "binary_sv2",
 ]
@@ -3127,7 +3178,6 @@ dependencies = [
 [[package]]
 name = "noise_sv2"
 version = "1.4.2"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -3465,16 +3515,30 @@ dependencies = [
 
 [[package]]
 name = "parsers_sv2"
-version = "0.4.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+version = "0.3.0"
 dependencies = [
  "binary_sv2",
- "common_messages_sv2",
- "extensions_sv2",
+ "common_messages_sv2 7.1.0",
+ "extensions_sv2 0.1.0",
  "framing_sv2",
- "job_declaration_sv2",
- "mining_sv2",
- "template_distribution_sv2",
+ "job_declaration_sv2 7.0.0",
+ "mining_sv2 9.0.0",
+ "template_distribution_sv2 5.0.0",
+]
+
+[[package]]
+name = "parsers_sv2"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e55f8826427373189222842066b5cfde043ac4de4a7b2798aead79536f5d5b8"
+dependencies = [
+ "binary_sv2",
+ "common_messages_sv2 7.2.0",
+ "extensions_sv2 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "framing_sv2",
+ "job_declaration_sv2 8.0.0",
+ "mining_sv2 10.0.0",
+ "template_distribution_sv2 5.1.0",
 ]
 
 [[package]]
@@ -4388,6 +4452,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "serde_urlencoded"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4604,6 +4677,7 @@ dependencies = [
  "axum",
  "bs58",
  "config",
+ "dashmap",
  "data-encoding",
  "dirs",
  "futures",
@@ -4631,35 +4705,37 @@ dependencies = [
 [[package]]
 name = "stratum-core"
 version = "0.4.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "162e6ce7fdb4e8f33e94da6c6fdaadc45dbb77a565d64015087886768c0e99ec"
 dependencies = [
  "binary_sv2",
  "bitcoin",
  "buffer_sv2",
  "channels_sv2",
  "codec_sv2",
- "common_messages_sv2",
- "extensions_sv2",
+ "common_messages_sv2 7.2.0",
+ "extensions_sv2 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "framing_sv2",
  "handlers_sv2",
- "job_declaration_sv2",
- "mining_sv2",
+ "job_declaration_sv2 8.0.0",
+ "mining_sv2 10.0.0",
  "noise_sv2",
- "parsers_sv2",
+ "parsers_sv2 0.4.0",
  "stratum_translation",
  "sv1_api",
- "template_distribution_sv2",
+ "template_distribution_sv2 5.1.0",
 ]
 
 [[package]]
 name = "stratum_translation"
 version = "0.3.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a689aca75104102bcb429ffcd24e7db212ff39b93169d5176ff343e13277efd8"
 dependencies = [
  "binary_sv2",
  "bitcoin",
  "channels_sv2",
- "mining_sv2",
+ "mining_sv2 10.0.0",
  "sv1_api",
  "tracing",
 ]
@@ -4700,7 +4776,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sv1_api"
 version = "4.0.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ea5d22a54f23a0f2a4142aeb035f9ce3e5c7907fe9e2aca25124b731e770cc8"
 dependencies = [
  "binary_sv2",
  "bitcoin_hashes 0.3.2",
@@ -4791,8 +4868,16 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "template_distribution_sv2"
+version = "5.0.0"
+dependencies = [
+ "binary_sv2",
+]
+
+[[package]]
+name = "template_distribution_sv2"
 version = "5.1.0"
-source = "git+https://github.com/stratum-mining/stratum?branch=main#cb033a48c107116c45f9e125190d34b73bdeb344"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9ad901d1a8d444eaa55b758e11314182d5799fa70060d40f6409e5fbe525d14"
 dependencies = [
  "binary_sv2",
 ]
@@ -5032,9 +5117,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
- "serde_spanned",
+ "serde_spanned 0.6.9",
  "toml_datetime 0.6.11",
  "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "toml"
+version = "1.1.2+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81f3d15e84cbcd896376e6730314d59fb5a87f31e4b038454184435cd57defee"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned 1.1.1",
+ "toml_datetime 1.1.1+spec-1.1.0",
+ "toml_parser",
+ "toml_writer",
+ "winnow 1.0.3",
 ]
 
 [[package]]
@@ -5063,7 +5163,7 @@ checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
  "indexmap",
  "serde",
- "serde_spanned",
+ "serde_spanned 0.6.9",
  "toml_datetime 0.6.11",
  "toml_write",
  "winnow 0.7.15",
@@ -5095,6 +5195,12 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+
+[[package]]
+name = "toml_writer"
+version = "1.1.1+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
 
 [[package]]
 name = "tower"
@@ -5224,6 +5330,8 @@ dependencies = [
  "clap",
  "config",
  "dashmap",
+ "ehash-core",
+ "ehash-sv2",
  "hex",
  "hotpath",
  "serde",
@@ -5232,6 +5340,7 @@ dependencies = [
  "stratum-apps",
  "tokio",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tracing",
 ]
 
@@ -5375,8 +5484,15 @@ dependencies = [
  "serde_json",
  "url",
  "utoipa",
+ "utoipa-swagger-ui-vendored",
  "zip",
 ]
+
+[[package]]
+name = "utoipa-swagger-ui-vendored"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2eebbbfe4093922c2b6734d7c679ebfebd704a0d7e56dfcb0d05818ce28977d"
 
 [[package]]
 name = "uuid"
@@ -6268,3 +6384,15 @@ dependencies = [
  "log",
  "simd-adler32",
 ]
+
+[[patch.unused]]
+name = "channels_sv2"
+version = "5.0.0"
+
+[[patch.unused]]
+name = "handlers_sv2"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "stratum-core"
+version = "0.3.0"

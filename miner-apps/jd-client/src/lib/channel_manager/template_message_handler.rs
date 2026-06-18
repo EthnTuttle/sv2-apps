@@ -95,10 +95,10 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
             for (downstream_id, downstream) in channel_manager_data.downstream.iter_mut() {
 
                 let messages_ = downstream.downstream_data.super_safe_lock(|data| {
-                    data.group_channel.on_new_template(msg.clone().into_static(), coinbase_outputs.clone()).map_err(|e| {
-                        tracing::error!("Error while adding template to group channel: {e:?}");
-                        JDCError::shutdown(e)
-                    })?;
+                    if let Err(e) = data.group_channel.on_new_template(msg.clone().into_static(), coinbase_outputs.clone()) {
+                        tracing::warn!("Skipping template for group channel (chain tip not yet set): {e:?}");
+                        return Ok::<Vec<RouteMessageTo>, Self::Error>(Vec::new());
+                    }
 
                     let group_channel_job = match msg.future_template {
                         true => {

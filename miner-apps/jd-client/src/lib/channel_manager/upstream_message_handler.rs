@@ -118,6 +118,12 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
         let (channel_state, template, custom_job, close_channel) =
             self.channel_manager_data.super_safe_lock(|data| {
                 let Some(pending_request) = data.pending_downstream_requests.front() else {
+                    if get_jd_mode() == JdMode::PoolMining {
+                        // In POOLMINING mode, keep the channel open for future downstreams.
+                        // The pool channel is shared across all downstreams via multiplexing.
+                        self.upstream_state.set(UpstreamState::Connected);
+                        return (self.upstream_state.get(), None, None, None);
+                    }
                     self.upstream_state.set(UpstreamState::NoChannel);
                     let close_channel =
                         create_close_channel_msg(msg.channel_id, "downstream not available");

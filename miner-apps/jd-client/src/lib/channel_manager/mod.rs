@@ -815,7 +815,7 @@ impl ChannelManager {
                                         task_manager_inner.clone(),
                                         supported_extensions_inner,
                                         required_extensions_inner,
-                                        None, // ehash_sender - TODO: wire up from ChannelManager
+                                        Some(this.channel_manager_io.ehash_sender.clone()),
                                     );
 
                                     this.channel_manager_io
@@ -1000,7 +1000,7 @@ impl ChannelManager {
                                         task_manager_inner.clone(),
                                         supported_extensions_inner,
                                         required_extensions_inner,
-                                        None, // ehash_sender - TODO: wire up from ChannelManager
+                                        Some(this.channel_manager_io.ehash_sender.clone()),
                                     );
 
                                     this.channel_manager_io.downstream_sender.super_safe_lock(|map| map.insert(downstream_id, channel_manager_sender_downstream));

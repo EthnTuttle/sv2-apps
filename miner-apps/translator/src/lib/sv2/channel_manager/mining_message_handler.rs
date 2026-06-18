@@ -840,16 +840,13 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
 
                     // update channel state
                     if let Err(e) = channel.on_set_new_prev_hash(m_static.clone()) {
-                        warn!("Skipping set_new_prev_hash for channel {}: {:?} (job not registered yet)",
+                        warn!("set_new_prev_hash for channel {}: {:?} (job not registered yet, forwarding anyway)",
                             m_static.channel_id, e);
-                    } else {
-                        // only forward if prevhash was successfully applied
-                        set_new_prev_hash_messages.push(m_static.clone());
-
-                        if let Some(job) = channel.get_active_job() {
-                            new_extended_mining_job_messages.push(job.clone().0);
-                        }
+                    } else if let Some(job) = channel.get_active_job() {
+                        new_extended_mining_job_messages.push(job.clone().0);
                     }
+                    // Always forward prevhash to SV1 server so pending jobs can be dispatched
+                    set_new_prev_hash_messages.push(m_static.clone());
                 }
                 Ok::<
                     (

@@ -422,8 +422,13 @@ impl JobDeclaratorClient {
                         use stratum_apps::stratum_core::parsers_sv2::{AnyMessage, Mining};
                         use stratum_apps::utils::types::Sv2Frame;
 
+                        let channel_user_identity = if upstream_entry.user_identity.is_empty() {
+                            self.config.jdc_signature().to_string()
+                        } else {
+                            upstream_entry.user_identity.clone()
+                        };
                         let open_channel = OpenExtendedMiningChannel {
-                            user_identity: self.config.jdc_signature().to_string().try_into().unwrap(),
+                            user_identity: channel_user_identity.try_into().unwrap(),
                             request_id: 1,
                             nominal_hash_rate: 1_000_000.0,
                             max_target: [0xff_u8; 32].into(),

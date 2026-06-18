@@ -427,6 +427,8 @@ impl JobDeclaratorClient {
                         } else {
                             upstream_entry.user_identity.clone()
                         };
+                        initial_channel_manager
+                            .set_user_identity(channel_user_identity.clone());
                         let open_channel = OpenExtendedMiningChannel {
                             user_identity: channel_user_identity.try_into().unwrap(),
                             request_id: 1,

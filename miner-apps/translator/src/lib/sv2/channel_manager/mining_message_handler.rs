@@ -417,8 +417,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         } else {
             // In non-aggregated mode, use the hpub in the miner's user_identity if present,
             // otherwise fall back to the translator's configured ehash_hpub.
-            let hpub =
-                parse_hpub_from_username(&user_identity).or_else(|| self.ehash_hpub.clone());
+            let hpub = parse_hpub_from_username(&user_identity).or_else(|| self.ehash_hpub.clone());
             (success.channel_id, hpub)
         };
 
@@ -1081,16 +1080,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                             .with_mut(&m_static.channel_id, |channel| {
                                 if let Err(e) = channel.on_set_new_prev_hash(m_static.clone()) {
                                     warn!(
-                                        "Skipping set_new_prev_hash for channel {}: {:?} (job not registered yet)",
+                                        "set_new_prev_hash for channel {}: {:?} (job not registered yet, forwarding anyway)",
                                         m_static.channel_id, e
                                     );
                                     return None;
                                 }
-                                Some(
-                                    channel
-                                        .get_active_job()
-                                        .map(|job| job.clone().job_message),
-                                )
+                                channel
+                                    .get_active_job()
+                                    .map(|job| job.clone().job_message)
                             });
                     let Some(applied) = messages else {
                         // we got a nonsense channel id, we should log an error and ignore the
@@ -1102,16 +1099,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         return Err(TproxyError::log(TproxyErrorKind::ChannelNotFound));
                     };
 
-                    // only forward if the prevhash was successfully applied
-                    if let Some(active_job) = applied {
-                        set_new_prev_hash_messages.push(m_static.clone());
-
-                        // for the channel, send one NewExtendedMiningJob message to the
-                        // SV1Server, if a job is active after the prevhash
-                        if let Some(job) = active_job {
-                            new_extended_mining_job_messages.push(job);
-                        }
+                    // for the channel, send one NewExtendedMiningJob message to the SV1Server if
+                    // the prevhash was applied and a job is active
+                    if let Some(job) = applied {
+                        new_extended_mining_job_messages.push(job);
                     }
+                    // Always forward prevhash to SV1 server so pending jobs can be dispatched
+                    set_new_prev_hash_messages.push(m_static.clone());
                 }
                 Ok::<(Vec<SetNewPrevHashOwned>, Vec<NewExtendedMiningJobOwned>), Self::Error>((
                     set_new_prev_hash_messages,

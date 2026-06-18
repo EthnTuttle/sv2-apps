@@ -131,7 +131,64 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         else {
             // In POOLMINING mode, keep the channel open for future downstreams.
             // The pool channel is shared across all downstreams via multiplexing.
+            // We must still rebuild the allocator and store the upstream channel
+            // so that later downstream opens use the pool's extranonce layout.
             if get_jd_mode() == JdMode::PoolMining {
+                let prefix_len = msg.extranonce_prefix.len();
+                let total_len = prefix_len as u16 + msg.extranonce_size;
+
+                let extranonce_allocator = match ExtranonceAllocator::from_upstream_prefix(
+                    msg.extranonce_prefix.to_owned_bytes(),
+                    Vec::new(),
+                    total_len as u8,
+                    JDC_MAX_CHANNELS,
+                ) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        warn!("Failed to build extranonce allocator in PoolMining: {e:?}");
+                        self.upstream_state.set(UpstreamState::NoChannel);
+                        let close_channel =
+                            create_close_channel_msg(msg.channel_id, "downstream not available");
+                        let close_channel = Mining::CloseChannel(close_channel);
+                        let sv2_frame: Sv2Frame = AnyMessage::Mining(close_channel)
+                            .try_into()
+                            .map_err(JDCError::shutdown)?;
+                        self.channel_manager_io
+                            .upstream_sender
+                            .send(sv2_frame)
+                            .await
+                            .map_err(|_e| JDCError::fallback(JDCErrorKind::ChannelErrorSender))?;
+                        return Ok(());
+                    }
+                };
+
+                let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::shutdown)?;
+                let extranonce_prefix =
+                    ExtranoncePrefix::from_wire(msg.extranonce_prefix.to_owned_bytes())
+                        .expect("prefix length already validated by allocator");
+                let extended_channel = ExtendedChannel::new(
+                    msg.channel_id,
+                    self.user_identity().to_string(),
+                    extranonce_prefix,
+                    Target::from_le_bytes(*msg.target.as_array()),
+                    0.0,
+                    true,
+                    msg.extranonce_size,
+                );
+
+                self.extranonce_allocator
+                    .set(extranonce_allocator)
+                    .map_err(JDCError::shutdown)?;
+                self.upstream_channel
+                    .set(Some(extended_channel))
+                    .map_err(JDCError::shutdown)?;
+                self.job_factory
+                    .set(Some(JobFactory::new(
+                        true,
+                        pool_tag_string,
+                        Some(self.miner_tag_string.clone()),
+                    )))
+                    .map_err(JDCError::shutdown)?;
                 self.upstream_state.set(UpstreamState::Connected);
                 return Ok(());
             }
@@ -676,6 +733,12 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     );
                 });
             }
+
+            // Register the job with each downstream extended channel so
+            // validate_share() can find it when shares arrive.
+            downstream.extended_channels.for_each_mut(|_channel_id, ext_ch| {
+                ext_ch.on_pool_job(msg_static.clone());
+            });
         });
 
         for message in messages {
@@ -769,6 +832,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     (downstream_id, channel_id, pool_job_id).into(),
                     synthetic_template_id,
                 );
+            });
+
+            // Update chain_tip and activate future jobs on downstream extended channels.
+            downstream.extended_channels.for_each_mut(|_channel_id, ext_ch| {
+                ext_ch.on_pool_prev_hash(msg_static.clone());
             });
         });
 
@@ -950,3 +1018,4 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         Ok(())
     }
 }
+

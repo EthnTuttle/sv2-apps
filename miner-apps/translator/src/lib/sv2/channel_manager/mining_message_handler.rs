@@ -760,14 +760,10 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     if aggregated_channel_id == m.channel_id || group_channel_id == m.channel_id {
                         // update all extended channel states
                         for mut extended_channel in self.extended_channels.iter_mut() {
-                            extended_channel
-                                .on_set_new_prev_hash(m_static.clone())
-                                .map_err(|e| {
-                                    error!("Failed to set new prev hash: {:?}", e);
-                                    TproxyError::fallback(
-                                        TproxyErrorKind::FailedToProcessSetNewPrevHash,
-                                    )
-                                })?;
+                            if let Err(e) = extended_channel.on_set_new_prev_hash(m_static.clone()) {
+                                warn!("Skipping set_new_prev_hash for channel {}: {:?} (job may not have been registered yet)",
+                                    extended_channel.key(), e);
+                            }
                         }
 
                         // make sure the SetNewPrevHash message is sent to the aggregated
@@ -798,29 +794,25 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                 // we are not in aggregated mode.. was the message sent to a group channel?
                 } else if let Some(mut group_channel) = self.group_channels.get_mut(&m.channel_id) {
                     // update group channel state
-                    group_channel
-                        .on_set_new_prev_hash(m_static.clone())
-                        .map_err(|e| {
-                            error!("Failed to set new prev hash: {:?}", e);
-                            TproxyError::fallback(TproxyErrorKind::FailedToProcessSetNewPrevHash)
-                        })?;
+                    if let Err(e) = group_channel.on_set_new_prev_hash(m_static.clone()) {
+                        warn!("Skipping group channel set_new_prev_hash for channel {}: {:?} (job may not be registered yet)",
+                            m.channel_id, e);
+                    }
 
                     // there's no aggregated channel, so we need to process the message for each
                     // individual channel on the group
                     for channel_id in group_channel.get_channel_ids() {
-                        let mut channel = self
+                        let Some(mut channel) = self
                             .extended_channels
                             .get_mut(channel_id)
-                            .ok_or(TproxyError::fallback(TproxyErrorKind::ChannelNotFound))?;
+                        else {
+                            warn!("Channel {} not found while processing SetNewPrevHash, skipping", channel_id);
+                            continue;
+                        };
 
-                        channel
-                            .on_set_new_prev_hash(m_static.clone())
-                            .map_err(|e| {
-                                error!("Failed to set new prev hash: {:?}", e);
-                                TproxyError::fallback(
-                                    TproxyErrorKind::FailedToProcessSetNewPrevHash,
-                                )
-                            })?;
+                        if let Err(e) = channel.on_set_new_prev_hash(m_static.clone()) {
+                            warn!("Skipping set_new_prev_hash for channel {}: {:?}", channel_id, e);
+                        }
 
                         // for each extended channel, send one SetNewPrevHash message to the
                         // SV1Server
@@ -829,20 +821,16 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                         set_new_prev_hash_messages.push(set_new_prev_hash_message);
 
                         // for each extended channel, send one NewExtendedMiningJob message to
-                        // the SV1Server
-                        let new_extended_mining_job_message = channel
-                            .get_active_job()
-                            .expect("active job must exist")
-                            .clone();
-                        new_extended_mining_job_messages.push(new_extended_mining_job_message.0);
+                        // the SV1Server (if job is available after prevhash)
+                        if let Some(job) = channel.get_active_job() {
+                            new_extended_mining_job_messages.push(job.clone().0);
+                        }
                     }
                 // if the message was not sent to a group channel, and we're not in aggregated
                 // mode, we need to process the message for a specific channel
                 } else {
                     let Some(mut channel) = self.extended_channels.get_mut(&m_static.channel_id)
                     else {
-                        // we got a nonsense channel id, we should log an error and ignore the
-                        // message
                         warn!(
                             "Channel not found: {}, ignoring SetNewPrevHash message",
                             m_static.channel_id
@@ -851,22 +839,17 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     };
 
                     // update channel state
-                    channel
-                        .on_set_new_prev_hash(m_static.clone())
-                        .map_err(|e| {
-                            error!("Failed to set new prev hash: {:?}", e);
-                            TproxyError::fallback(TproxyErrorKind::FailedToProcessSetNewPrevHash)
-                        })?;
+                    if let Err(e) = channel.on_set_new_prev_hash(m_static.clone()) {
+                        warn!("Skipping set_new_prev_hash for channel {}: {:?} (job not registered yet)",
+                            m_static.channel_id, e);
+                    } else {
+                        // only forward if prevhash was successfully applied
+                        set_new_prev_hash_messages.push(m_static.clone());
 
-                    // make sure the SetNewPrevHash message is sent to the channel
-                    set_new_prev_hash_messages.push(m_static.clone());
-
-                    // for the channel, send one NewExtendedMiningJob message to the SV1Server
-                    let new_extended_mining_job_message = channel
-                        .get_active_job()
-                        .expect("active job must exist")
-                        .clone();
-                    new_extended_mining_job_messages.push(new_extended_mining_job_message.0);
+                        if let Some(job) = channel.get_active_job() {
+                            new_extended_mining_job_messages.push(job.clone().0);
+                        }
+                    }
                 }
                 Ok::<
                     (

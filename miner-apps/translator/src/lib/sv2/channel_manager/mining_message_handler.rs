@@ -760,14 +760,10 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     if aggregated_channel_id == m.channel_id || group_channel_id == m.channel_id {
                         // update all extended channel states
                         for mut extended_channel in self.extended_channels.iter_mut() {
-                            extended_channel
-                                .on_set_new_prev_hash(m_static.clone())
-                                .map_err(|e| {
-                                    error!("Failed to set new prev hash: {:?}", e);
-                                    TproxyError::fallback(
-                                        TproxyErrorKind::FailedToProcessSetNewPrevHash,
-                                    )
-                                })?;
+                            if let Err(e) = extended_channel.on_set_new_prev_hash(m_static.clone()) {
+                                warn!("Skipping set_new_prev_hash for channel {}: {:?} (job may not have been registered yet)",
+                                    extended_channel.key(), e);
+                            }
                         }
 
                         // make sure the SetNewPrevHash message is sent to the aggregated
@@ -808,19 +804,17 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     // there's no aggregated channel, so we need to process the message for each
                     // individual channel on the group
                     for channel_id in group_channel.get_channel_ids() {
-                        let mut channel = self
+                        let Some(mut channel) = self
                             .extended_channels
                             .get_mut(channel_id)
-                            .ok_or(TproxyError::fallback(TproxyErrorKind::ChannelNotFound))?;
+                        else {
+                            warn!("Channel {} not found while processing SetNewPrevHash, skipping", channel_id);
+                            continue;
+                        };
 
-                        channel
-                            .on_set_new_prev_hash(m_static.clone())
-                            .map_err(|e| {
-                                error!("Failed to set new prev hash: {:?}", e);
-                                TproxyError::fallback(
-                                    TproxyErrorKind::FailedToProcessSetNewPrevHash,
-                                )
-                            })?;
+                        if let Err(e) = channel.on_set_new_prev_hash(m_static.clone()) {
+                            warn!("Skipping set_new_prev_hash for channel {}: {:?}", channel_id, e);
+                        }
 
                         // for each extended channel, send one SetNewPrevHash message to the
                         // SV1Server

@@ -169,6 +169,9 @@ pub struct ChannelManager {
     expected_payout_distribution: Arc<OnceLock<Option<PayoutMode>>>,
     /// Current mode Tproxy is operating in.
     pub(crate) mode: TproxyMode,
+    /// Optional ehash public key for the translator. Used as the fallback hpub
+    /// when sending RegisterChannelPubkey to upstream after channel open.
+    pub(crate) ehash_hpub: Option<ehash_core::EhashPubkey>,
     /// Required to show or not show hashrate on monitoring.
     #[cfg(feature = "monitoring")]
     pub(crate) report_hashrate: bool,
@@ -283,6 +286,7 @@ impl ChannelManager {
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
         tproxy_mode: TproxyMode,
+        ehash_hpub: Option<ehash_core::EhashPubkey>,
         #[cfg(feature = "monitoring")] report_hashrate: bool,
     ) -> Self {
         let channel_manager_io = ChannelManagerIo::new(
@@ -305,6 +309,7 @@ impl ChannelManager {
             aggregated_channel_state: AtomicAggregatedState::new(AggregatedState::NoChannel),
             expected_payout_distribution: Arc::new(OnceLock::new()),
             mode: tproxy_mode,
+            ehash_hpub,
             #[cfg(feature = "monitoring")]
             report_hashrate,
         }
@@ -995,6 +1000,60 @@ impl ChannelManager {
         Ok(())
     }
 
+    /// Sends a RegisterChannelPubkey ehash extension message to upstream.
+    ///
+    /// This associates the miner's hpub with their upstream channel for ehash
+    /// token issuance. The message is fire-and-forget: failure is logged but
+    /// does not trigger fallback or shutdown since ehash is an optional enhancement.
+    async fn send_register_channel_pubkey(
+        &self,
+        channel_id: u32,
+        hpub: &ehash_core::EhashPubkey,
+    ) {
+        // Build the RegisterChannelPubkey payload manually:
+        // channel_id (4 bytes LE) + pubkey (33 bytes) = 37 bytes
+        let mut payload = Vec::with_capacity(37);
+        payload.extend_from_slice(&channel_id.to_le_bytes());
+        payload.extend_from_slice(hpub.as_bytes());
+
+        // Build the 6-byte SV2 header:
+        // extension_type (2 bytes LE) + msg_type (1 byte) + msg_length (3 bytes LE)
+        let extension_type: u16 = ehash_sv2::EHASH_EXTENSION_TYPE; // 0x0100, channel_bit=false
+        let msg_length = payload.len() as u32; // 37
+        let mut frame_bytes = Vec::with_capacity(6 + payload.len());
+        frame_bytes.extend_from_slice(&extension_type.to_le_bytes());
+        frame_bytes.push(ehash_sv2::MSG_TYPE_REGISTER_CHANNEL_PUBKEY); // 0x02
+        frame_bytes.extend_from_slice(&msg_length.to_le_bytes()[..3]);
+        frame_bytes.extend_from_slice(&payload);
+
+        let sv2_frame = match StandardSv2Frame::from_bytes(frame_bytes.into()) {
+            Ok(frame) => frame,
+            Err(missing) => {
+                error!(
+                    "Failed to construct RegisterChannelPubkey frame: {}",
+                    missing
+                );
+                return;
+            }
+        };
+
+        match self.channel_manager_io.upstream_sender.send(sv2_frame).await {
+            Ok(()) => {
+                info!(
+                    "Sent RegisterChannelPubkey to upstream: channel_id={}, hpub={}",
+                    channel_id,
+                    hpub.to_bech32()
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to send RegisterChannelPubkey to upstream: {:?}",
+                    e
+                );
+            }
+        }
+    }
+
     /// Gets the next sequence number for a valid share and increments the counter.
     ///
     /// The counter_key determines which counter to use:
@@ -1031,6 +1090,7 @@ mod tests {
             vec![],
             vec![],
             TproxyMode::from(true),
+            None,
             #[cfg(feature = "monitoring")]
             true,
         )

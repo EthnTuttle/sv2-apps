@@ -132,6 +132,7 @@ mod tests {
             vec![],
             vec![],
             TproxyMode::Aggregated,
+            None,
             true,
         )
     }

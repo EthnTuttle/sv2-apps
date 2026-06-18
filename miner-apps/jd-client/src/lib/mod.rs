@@ -26,7 +26,7 @@ use crate::{
     channel_manager::ChannelManager,
     config::JobDeclaratorClientConfig,
     error::JDCErrorKind,
-    jd_mode::{set_jd_mode, JDMode},
+    jd_mode::JDMode,
     job_declarator::JobDeclarator,
     template_receiver::{
         bitcoin_core::{connect_to_bitcoin_core, BitcoinCoreSv2TDPConfig},
@@ -390,7 +390,7 @@ impl JobDeclaratorClient {
                 self.cancellation_token.cancel();
             } else {
                 info!("Starting in pool mining mode (Mining Protocol only, no JD)");
-                set_jd_mode(jd_mode::JdMode::PoolMining);
+                mode.set_pool_mining();
 
                 // Try to connect to the first upstream (pool only, no JDS)
                 let upstream_entry = &upstream_addresses[0];
@@ -444,7 +444,7 @@ impl JobDeclaratorClient {
                     }
                     Err(e) => {
                         error!("Failed to connect to pool in PoolMining mode: {:?}", e);
-                        set_jd_mode(jd_mode::JdMode::SoloMining);
+                        mode.set_solo_mining();
                     }
                 }
             }
@@ -479,7 +479,7 @@ impl JobDeclaratorClient {
                 )
                 .await
             {
-                Ok((upstream, job_declarator, user_identity)) => {
+                Ok((upstream, job_declarator_opt, user_identity)) => {
                     initial_channel_manager.set_user_identity(user_identity);
 
                     upstream
@@ -492,13 +492,15 @@ impl JobDeclaratorClient {
                         )
                         .await;
 
-                    job_declarator
-                        .start(
-                            self.cancellation_token.clone(),
-                            fallback_coordinator.clone(),
-                            task_manager.clone(),
-                        )
-                        .await;
+                    if let Some(job_declarator) = job_declarator_opt {
+                        job_declarator
+                            .start(
+                                self.cancellation_token.clone(),
+                                fallback_coordinator.clone(),
+                                task_manager.clone(),
+                            )
+                            .await;
+                    }
 
                     initial_channel_manager
                         .upstream_state
@@ -571,8 +573,20 @@ impl JobDeclaratorClient {
 
         info!("Spawning status listener task...");
         let mut fallback_token = fallback_coordinator.token();
+        const UPSTREAM_RETRY_INTERVAL_SECS: u64 = 60;
 
         loop {
+            // Create a retry sleep that only resolves when we're in solo fallback
+            // but configured for a pool/JD mode (i.e., we should be retrying).
+            let retry_sleep = async {
+                if mode.is_solo_mining() && !mode.is_config_solo_mining() {
+                    tokio::time::sleep(Duration::from_secs(UPSTREAM_RETRY_INTERVAL_SECS)).await;
+                } else {
+                    // Never resolve — we're not in a fallback state that needs retrying
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
                 biased;
 
@@ -655,7 +669,7 @@ impl JobDeclaratorClient {
                         )
                         .await
                     {
-                        Ok((upstream, job_declarator, user_identity)) => {
+                        Ok((upstream, job_declarator_opt, user_identity)) => {
                             channel_manager.set_user_identity(user_identity);
 
                             upstream
@@ -668,13 +682,15 @@ impl JobDeclaratorClient {
                                 )
                                 .await;
 
-                            job_declarator
-                                .start(
-                                    self.cancellation_token.clone(),
-                                    fallback_coordinator.clone(),
-                                    task_manager.clone(),
-                                )
-                                .await;
+                            if let Some(job_declarator) = job_declarator_opt {
+                                job_declarator
+                                    .start(
+                                        self.cancellation_token.clone(),
+                                        fallback_coordinator.clone(),
+                                        task_manager.clone(),
+                                    )
+                                    .await;
+                            }
 
                             channel_manager
                                 .upstream_state
@@ -807,6 +823,175 @@ impl JobDeclaratorClient {
                         }
                     });
                 }
+                _ = retry_sleep => {
+                    info!(
+                        "Periodic upstream retry: attempting to reconnect to pool (solo for {}s)...",
+                        UPSTREAM_RETRY_INTERVAL_SECS
+                    );
+
+                    // Create a fresh FallbackCoordinator for the reconnection attempt
+                    fallback_coordinator = FallbackCoordinator::new();
+                    fallback_token = fallback_coordinator.token();
+
+                    // Recreate channels for the new attempt
+                    let (channel_manager_to_upstream_sender_new, channel_manager_to_upstream_receiver_new) =
+                        unbounded();
+                    let (upstream_to_channel_manager_sender_new, upstream_to_channel_manager_receiver_new) =
+                        unbounded();
+                    let (channel_manager_to_jd_sender_new, channel_manager_to_jd_receiver_new) = unbounded();
+                    let (jd_to_channel_manager_sender_new, jd_to_channel_manager_receiver_new) = unbounded();
+
+                    let (downstream_to_channel_manager_sender_new, downstream_to_channel_manager_receiver_new) =
+                        unbounded();
+
+                    // Create a fresh channel_manager with new channels
+                    let channel_manager = match ChannelManager::new(
+                        self.config.clone(),
+                        channel_manager_to_upstream_sender_new.clone(),
+                        upstream_to_channel_manager_receiver_new.clone(),
+                        channel_manager_to_jd_sender_new.clone(),
+                        jd_to_channel_manager_receiver_new.clone(),
+                        channel_manager_to_tp_sender.clone(),
+                        tp_to_channel_manager_receiver.clone(),
+                        downstream_to_channel_manager_receiver_new.clone(),
+                        encoded_outputs.clone(),
+                        self.config.supported_extensions().to_vec(),
+                        self.config.required_extensions().to_vec(),
+                        mode.clone(),
+                        ehash_report_sender.clone(),
+                    )
+                    .await
+                    {
+                        Ok(channel_manager) => channel_manager,
+                        Err(e) => {
+                            error!(error = ?e, "Failed to initialize channel manager during retry");
+                            // Stay in solo mode, will retry on next interval
+                            continue;
+                        }
+                    };
+
+                    channel_manager.clone()
+                        .start(
+                            self.cancellation_token.clone(),
+                            fallback_coordinator.clone(),
+                            task_manager.clone(),
+                            miner_coinbase_outputs.clone(),
+                        )
+                        .await;
+
+                    // Reset tried_or_flagged so upstreams can be retried
+                    for entry in upstream_addresses.iter_mut() {
+                        entry.tried_or_flagged = false;
+                    }
+
+                    match self
+                        .initialize_jd(
+                            &mut upstream_addresses,
+                            channel_manager_to_upstream_receiver_new.clone(),
+                            upstream_to_channel_manager_sender_new.clone(),
+                            channel_manager_to_jd_receiver_new.clone(),
+                            jd_to_channel_manager_sender_new.clone(),
+                            self.cancellation_token.clone(),
+                            fallback_coordinator.clone(),
+                            mode.clone(),
+                            task_manager.clone(),
+                        )
+                        .await
+                    {
+                        Ok((upstream, job_declarator_opt, user_identity)) => {
+                            info!("Periodic retry: upstream reconnection successful!");
+                            channel_manager.set_user_identity(user_identity);
+
+                            upstream
+                                .start(
+                                    self.config.min_supported_version(),
+                                    self.config.max_supported_version(),
+                                    self.cancellation_token.clone(),
+                                    fallback_coordinator.clone(),
+                                    task_manager.clone(),
+                                )
+                                .await;
+
+                            if let Some(job_declarator) = job_declarator_opt {
+                                job_declarator
+                                    .start(
+                                        self.cancellation_token.clone(),
+                                        fallback_coordinator.clone(),
+                                        task_manager.clone(),
+                                    )
+                                    .await;
+                            }
+
+                            channel_manager
+                                .upstream_state
+                                .set(UpstreamState::NoChannel);
+
+                            _ = channel_manager.allocate_tokens(2).await;
+
+                            // Spawn downstream server for this new channel_manager
+                            task_manager.spawn({
+                                let config = self.config.clone();
+                                let cancellation_token = self.cancellation_token.clone();
+                                let task_manager = task_manager.clone();
+                                let fallback_coordinator = fallback_coordinator.clone();
+                                #[cfg(feature = "iroh-transport")]
+                                let channel_manager_for_iroh = channel_manager.clone();
+                                async move {
+                                    if let Err(e) = channel_manager
+                                        .start_downstream_server(
+                                            *config.authority_public_key(),
+                                            *config.authority_secret_key(),
+                                            config.cert_validity_sec(),
+                                            *config.listening_address(),
+                                            task_manager.clone(),
+                                            cancellation_token.clone(),
+                                            fallback_coordinator.clone(),
+                                            downstream_to_channel_manager_sender_new.clone(),
+                                            config.supported_extensions().to_vec(),
+                                            config.required_extensions().to_vec(),
+                                        )
+                                        .await {
+                                            tracing::error!(?e, "Downstream server task exited with error (retry)");
+                                            cancellation_token.cancel();
+                                        }
+
+                                    #[cfg(feature = "iroh-transport")]
+                                    {
+                                        if let Some(iroh_config) = config.iroh_downstream() {
+                                            if iroh_config.enabled {
+                                                let cm_arc = std::sync::Arc::new(channel_manager_for_iroh);
+                                                if let Err(e) = cm_arc
+                                                    .start_iroh_downstream_listener(
+                                                        *config.authority_public_key(),
+                                                        *config.authority_secret_key(),
+                                                        config.cert_validity_sec(),
+                                                        iroh_config,
+                                                        task_manager,
+                                                        cancellation_token.clone(),
+                                                        fallback_coordinator,
+                                                        downstream_to_channel_manager_sender_new,
+                                                        config.supported_extensions().to_vec(),
+                                                        config.required_extensions().to_vec(),
+                                                    )
+                                                    .await
+                                                {
+                                                    tracing::error!(?e, "Iroh downstream listener exited with error (retry)");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            info!(
+                                "Periodic retry: upstream reconnection failed ({:?}), will retry in {}s",
+                                e, UPSTREAM_RETRY_INTERVAL_SECS
+                            );
+                            // Stay in solo mode — the next loop iteration will sleep again
+                        }
+                    };
+                }
                 _ = tokio::signal::ctrl_c() => {
                     info!("Ctrl+C received — initiating graceful shutdown...");
                     self.cancellation_token.cancel();
@@ -880,7 +1065,7 @@ impl JobDeclaratorClient {
         fallback_coordinator: FallbackCoordinator,
         mode: JDMode,
         task_manager: Arc<TaskManager>,
-    ) -> Result<(Upstream, JobDeclarator, String), JDCErrorKind> {
+    ) -> Result<(Upstream, Option<JobDeclarator>, String), JDCErrorKind> {
         const MAX_RETRIES: usize = 3;
         let upstream_len = upstreams.len();
         for (i, upstream_entry) in upstreams.iter_mut().enumerate() {
@@ -934,9 +1119,9 @@ impl JobDeclaratorClient {
                 )
                 .await
                 {
-                    Ok((upstream, jd)) => {
+                    Ok((upstream, jd_opt)) => {
                         upstream_entry.tried_or_flagged = true;
-                        return Ok((upstream, jd, upstream_entry.user_identity.clone()));
+                        return Ok((upstream, jd_opt, upstream_entry.user_identity.clone()));
                     }
                     Err(e) => {
                         tracing::error!("Upstream and JDS connection terminated");
@@ -994,7 +1179,7 @@ async fn try_initialize_single(
     mode: JDMode,
     task_manager: Arc<TaskManager>,
     config: &JobDeclaratorClientConfig,
-) -> Result<(Upstream, JobDeclarator), JDCErrorKind> {
+) -> Result<(Upstream, Option<JobDeclarator>), JDCErrorKind> {
     info!("Upstream connection in-progress at initialize single");
     let upstream = Upstream::new(
         upstream_entry,
@@ -1010,6 +1195,13 @@ async fn try_initialize_single(
 
     info!("Upstream connection done at initialize single");
 
+    // In PoolMining mode (or when no JDS address is configured), the pool handles
+    // job declaration — skip connecting to JDS entirely.
+    if mode.is_config_pool_mining() || upstream_entry.jds_host.is_none() {
+        info!("PoolMining mode or no JDS configured — skipping JobDeclarator connection");
+        return Ok((upstream, None));
+    }
+
     let job_declarator = JobDeclarator::new(
         upstream_entry,
         jd_to_channel_manager_sender,
@@ -1022,7 +1214,7 @@ async fn try_initialize_single(
     .await
     .map_err(|error| error.kind)?;
 
-    Ok((upstream, job_declarator))
+    Ok((upstream, Some(job_declarator)))
 }
 
 impl Drop for JobDeclaratorClient {

@@ -100,7 +100,7 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
         let reserved_downstream_rollable = self.reserved_downstream_rollable_extranonce_size;
         let min_extranonce_size =
             JDC_LOCAL_PREFIX_BYTES as u16 + reserved_downstream_rollable as u16;
-        if msg.extranonce_size < min_extranonce_size {
+        if get_jd_mode() != JdMode::PoolMining && msg.extranonce_size < min_extranonce_size {
             warn!(
                 "Pool granted extranonce_size={} but JDC requires at least {} \
                  ({} bytes for its prefix + {} reserved rollable bytes for downstream), \
@@ -118,6 +118,12 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
             .with(|pending| pending.front().map(|request| request.hashrate()))
             .map_err(JDCError::shutdown)?
         else {
+            // In POOLMINING mode, keep the channel open for future downstreams.
+            // The pool channel is shared across all downstreams via multiplexing.
+            if get_jd_mode() == JdMode::PoolMining {
+                self.upstream_state.set(UpstreamState::Connected);
+                return Ok(());
+            }
             self.upstream_state.set(UpstreamState::NoChannel);
             let close_channel =
                 create_close_channel_msg(msg.channel_id, "downstream not available");

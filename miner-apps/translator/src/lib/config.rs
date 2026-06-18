@@ -54,6 +54,12 @@ pub struct TranslatorConfig {
     /// upstream.
     #[serde(default)]
     pub required_extensions: Vec<u16>,
+    /// Optional ehash public key (bech32 "hpub1..." format) for the translator.
+    /// In aggregated mode, this is sent as the RegisterChannelPubkey for the single upstream
+    /// channel. In non-aggregated mode, this is the fallback hpub used when a miner's
+    /// user_identity does not contain a valid hpub.
+    #[serde(default)]
+    pub ehash_hpub: Option<String>,
     /// The path to the log file for the Translator.
     #[serde(default, deserialize_with = "opt_path_from_toml")]
     log_file: Option<PathBuf>,
@@ -155,6 +161,7 @@ impl TranslatorConfig {
             aggregate_channels,
             supported_extensions,
             required_extensions,
+            ehash_hpub: None,
             log_file: None,
             monitoring_address,
             monitoring_cache_refresh_secs,
@@ -204,6 +211,13 @@ impl TranslatorConfig {
             }),
             Err(e) => Err(e),
         }
+    }
+
+    /// Parses and validates the configured ehash_hpub, returning the parsed pubkey if valid.
+    pub fn parsed_ehash_hpub(&self) -> Option<ehash_core::EhashPubkey> {
+        self.ehash_hpub
+            .as_ref()
+            .and_then(|s| ehash_core::EhashPubkey::from_bech32(s).ok())
     }
 
     pub fn set_log_dir(&mut self, log_dir: Option<PathBuf>) {

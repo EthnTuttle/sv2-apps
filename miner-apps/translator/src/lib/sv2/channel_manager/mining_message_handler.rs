@@ -6,6 +6,7 @@ use crate::{
     },
     utils::{AggregatedState, AGGREGATED_CHANNEL_ID},
 };
+use ehash_core::parse_hpub_from_username;
 use stratum_apps::{
     stratum_core::{
         bitcoin::Target,
@@ -26,7 +27,7 @@ use stratum_apps::{
     },
     utils::types::{DownstreamId, Hashrate},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[cfg_attr(not(test), hotpath::measure_all)]
 impl HandleMiningMessagesFromServerAsync for ChannelManager {
@@ -368,6 +369,36 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                 error!("Failed to send OpenExtendedMiningChannelSuccess: {:?}", e);
                 TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
             })?;
+
+        // Send RegisterChannelPubkey to upstream JDC after channel open.
+        // Determine the hpub to use and the upstream channel_id.
+        let (upstream_channel_id, hpub_to_send) = if self.mode.is_aggregated() {
+            // In aggregated mode, use the translator's configured ehash_hpub
+            // and the real upstream channel_id (stored under AGGREGATED_CHANNEL_ID).
+            let upstream_id = self
+                .extended_channels
+                .get(&AGGREGATED_CHANNEL_ID)
+                .map(|ch| ch.get_channel_id())
+                .unwrap_or(success.channel_id);
+            (upstream_id, self.ehash_hpub.clone())
+        } else {
+            // In non-aggregated mode, try to parse hpub from the user_identity.
+            // If the miner connected with an hpub username, use it; otherwise
+            // fall back to the translator's configured ehash_hpub.
+            let hpub = parse_hpub_from_username(&user_identity)
+                .or_else(|| self.ehash_hpub.clone());
+            (success.channel_id, hpub)
+        };
+
+        if let Some(hpub) = hpub_to_send {
+            self.send_register_channel_pubkey(upstream_channel_id, &hpub)
+                .await;
+        } else {
+            debug!(
+                "No ehash_hpub available for channel_id={}, skipping RegisterChannelPubkey",
+                upstream_channel_id
+            );
+        }
 
         // In aggregated mode, serve any downstream requests that were buffered in
         // pending_channels while the upstream channel was being established (Pending state).

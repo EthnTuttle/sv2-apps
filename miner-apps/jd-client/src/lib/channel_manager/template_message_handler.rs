@@ -107,13 +107,18 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
             Vec::new();
 
         self.downstream.try_for_each(|downstream_id, downstream| {
-            let group_channel_job = downstream
+            // In PoolMining mode (and generally before the chain tip is set), applying a
+            // template to the group channel can fail; skip this downstream rather than
+            // crashing the whole channel manager.
+            let group_channel_job = match downstream
                 .group_channel
                 .with(|group_channel| {
                     group_channel
                         .on_new_template(msg.clone().into_static(), coinbase_outputs.clone())
                         .map_err(|e| {
-                            tracing::error!("Error while adding template to group channel: {e:?}");
+                            tracing::warn!(
+                                "Skipping template for group channel (chain tip not yet set): {e:?}"
+                            );
                             JDCError::shutdown(e)
                         })?;
 
@@ -131,7 +136,11 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
                     };
                     Ok::<_, Self::Error>(job.clone())
                 })
-                .map_err(JDCError::shutdown)??;
+                .map_err(JDCError::shutdown)?
+            {
+                Ok(job) => job,
+                Err(_) => return Ok(()),
+            };
 
             if let (
                 Some(token),

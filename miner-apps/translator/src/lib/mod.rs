@@ -179,6 +179,7 @@ impl TranslatorSv2 {
             self.config.supported_extensions.clone(),
             self.config.required_extensions.clone(),
             tproxy_mode,
+            self.config.parsed_ehash_hpub(),
             #[cfg(feature = "monitoring")]
             self.config.downstream_difficulty_config.enable_vardiff,
         ));
@@ -274,6 +275,7 @@ impl TranslatorSv2 {
                                     self.config.supported_extensions.clone(),
                                     self.config.required_extensions.clone(),
                                     tproxy_mode,
+                                    self.config.parsed_ehash_hpub(),
                                     #[cfg(feature = "monitoring")]
                                     self.config.downstream_difficulty_config.enable_vardiff,
                                 ));

@@ -149,4 +149,12 @@ impl JDMode {
     pub fn is_config_coinbase_only(&self) -> bool {
         self.config_mode == ConfigJDCMode::CoinbaseOnly
     }
+
+    pub fn is_config_pool_mining(&self) -> bool {
+        self.config_mode == ConfigJDCMode::PoolMining
+    }
+
+    pub fn is_config_solo_mining(&self) -> bool {
+        self.config_mode == ConfigJDCMode::SoloMining
+    }
 }

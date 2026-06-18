@@ -794,12 +794,10 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                 // we are not in aggregated mode.. was the message sent to a group channel?
                 } else if let Some(mut group_channel) = self.group_channels.get_mut(&m.channel_id) {
                     // update group channel state
-                    group_channel
-                        .on_set_new_prev_hash(m_static.clone())
-                        .map_err(|e| {
-                            error!("Failed to set new prev hash: {:?}", e);
-                            TproxyError::fallback(TproxyErrorKind::FailedToProcessSetNewPrevHash)
-                        })?;
+                    if let Err(e) = group_channel.on_set_new_prev_hash(m_static.clone()) {
+                        warn!("Skipping group channel set_new_prev_hash for channel {}: {:?} (job may not be registered yet)",
+                            m.channel_id, e);
+                    }
 
                     // there's no aggregated channel, so we need to process the message for each
                     // individual channel on the group

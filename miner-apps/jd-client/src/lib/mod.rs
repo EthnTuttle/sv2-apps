@@ -93,7 +93,10 @@ impl JobDeclaratorClient {
                     running.shutdown().await;
                     return Ok(());
                 }
-                RuntimeEvent::Fallback => {
+                event @ (RuntimeEvent::Fallback | RuntimeEvent::RetryUpstream) => {
+                    if matches!(event, RuntimeEvent::RetryUpstream) {
+                        running.reset_upstream_flags();
+                    }
                     let tp_ready_runtime = running.cleanup_for_fallback().await;
 
                     running = match tp_ready_runtime.bootstrap_mining().await {

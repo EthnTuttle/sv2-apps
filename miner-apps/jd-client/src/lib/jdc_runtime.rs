@@ -714,13 +714,15 @@ impl JdcRuntime<ChannelManagerReady> {
                     )
                     .await;
 
-                job_declarator
-                    .start(
-                        self.jd_client.cancellation_token.clone(),
-                        self.fallback_coordinator.clone(),
-                        self.task_manager.clone(),
-                    )
-                    .await;
+                if let Some(job_declarator) = job_declarator {
+                    job_declarator
+                        .start(
+                            self.jd_client.cancellation_token.clone(),
+                            self.fallback_coordinator.clone(),
+                            self.task_manager.clone(),
+                        )
+                        .await;
+                }
 
                 self.state.channel_manager.set_user_identity(user_identity);
                 self.state
@@ -738,7 +740,7 @@ impl JdcRuntime<ChannelManagerReady> {
                     bitcoin_core_sv2: self.bitcoin_core_sv2,
                     jd_client: self.jd_client,
                     upstream_addresses: self.upstream_addresses,
-            ehash_report_sender: self.ehash_report_sender,
+                    ehash_report_sender: self.ehash_report_sender,
                     state: UpstreamReady {
                         io: self.state.io,
                         channel_manager: self.state.channel_manager,
@@ -796,14 +798,20 @@ impl JdcRuntime<ChannelManagerReady> {
             )
             .await;
 
+        let channel_user_identity = if upstream_entry.user_identity.is_empty() {
+            self.jd_client.config.jdc_signature().to_string()
+        } else {
+            upstream_entry.user_identity.clone()
+        };
         let open_channel = OpenExtendedMiningChannel {
-            user_identity: self
-                .jd_client
-                .config
-                .jdc_signature()
-                .to_string()
-                .try_into()
-                .expect("jdc_signature fits in Str0255"),
+            user_identity: match channel_user_identity.clone().try_into() {
+                Ok(identity) => identity,
+                Err(e) => {
+                    error!("PoolMining user identity does not fit in Str0255: {e:?}");
+                    self.mode.set_solo_mining();
+                    return Err((JDCErrorKind::CouldNotInitiateSystem, self));
+                }
+            },
             request_id: 1,
             nominal_hash_rate: 1_000_000.0,
             max_target: [0xff_u8; 32].into(),
@@ -823,7 +831,7 @@ impl JdcRuntime<ChannelManagerReady> {
 
         self.state
             .channel_manager
-            .set_user_identity(upstream_entry.user_identity.clone());
+            .set_user_identity(channel_user_identity);
         self.state
             .channel_manager
             .upstream_state
@@ -868,7 +876,9 @@ impl JdcRuntime<ChannelManagerReady> {
     }
 
     /// Initializes an upstream pool + JD connection pair.
-    async fn initialize_jd(&mut self) -> Result<(Upstream, JobDeclarator, String), JDCErrorKind> {
+    async fn initialize_jd(
+        &mut self,
+    ) -> Result<(Upstream, Option<JobDeclarator>, String), JDCErrorKind> {
         const MAX_RETRIES: usize = 3;
         let upstream_len = self.upstream_addresses.len();
 
@@ -979,7 +989,7 @@ impl JdcRuntime<ChannelManagerReady> {
     async fn try_initialize_single(
         &self,
         upstream_entry: &UpstreamEntry,
-    ) -> JDCResult<(Upstream, JobDeclarator), super::error::JobDeclaratorClient> {
+    ) -> JDCResult<(Upstream, Option<JobDeclarator>), super::error::JobDeclaratorClient> {
         info!("Upstream connection in-progress at initialize single");
         let upstream = Upstream::new(
             upstream_entry,
@@ -998,6 +1008,13 @@ impl JdcRuntime<ChannelManagerReady> {
 
         info!("Upstream connection done at initialize single");
 
+        // In PoolMining mode (or when no JDS address is configured), the pool handles
+        // job declaration, so no JobDeclarator connection is made.
+        if self.mode.is_config_pool_mining() || upstream_entry.jds_host.is_none() {
+            info!("PoolMining mode or no JDS configured — skipping JobDeclarator connection");
+            return Ok((upstream, None));
+        }
+
         let job_declarator = JobDeclarator::new(
             upstream_entry,
             self.state.io.jd_to_channel_manager_sender.clone(),
@@ -1013,7 +1030,7 @@ impl JdcRuntime<ChannelManagerReady> {
             _ => JDCError::fallback(err.kind),
         })?;
 
-        Ok((upstream, job_declarator))
+        Ok((upstream, Some(job_declarator)))
     }
 }
 
@@ -1076,24 +1093,80 @@ impl JdcRuntime<SoloMiningReady> {
 pub(super) enum RuntimeEvent {
     Shutdown,
     Fallback,
+    /// Periodic retry from solo fallback: an upstream pool became reachable again.
+    RetryUpstream,
 }
+
+/// Interval between upstream reconnection attempts while running in solo mode as a
+/// fallback from a pool/JD configured mode.
+const UPSTREAM_RETRY_INTERVAL_SECS: u64 = 60;
 
 impl JdcRuntime<Running> {
     pub(super) async fn wait(&self) -> RuntimeEvent {
         info!("Spawning status listener task...");
         let fallback_token = self.fallback_coordinator.token();
 
-        tokio::select! {
-            biased;
+        loop {
+            // Resolves only when running solo as a fallback from a pool/JD configured mode,
+            // i.e. when the upstream should be periodically retried.
+            let retry_sleep = async {
+                if self.mode.is_solo_mining() && !self.mode.is_config_solo_mining() {
+                    tokio::time::sleep(Duration::from_secs(UPSTREAM_RETRY_INTERVAL_SECS)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
 
-            _ = self.jd_client.cancellation_token.cancelled() => {
-                RuntimeEvent::Shutdown
-            }
-            _ = fallback_token.cancelled() => {
-                warn!("Upstream/Job Declarator connection dropped — attempting reconnection...");
-                RuntimeEvent::Fallback
+            tokio::select! {
+                biased;
+
+                _ = self.jd_client.cancellation_token.cancelled() => {
+                    return RuntimeEvent::Shutdown;
+                }
+                _ = fallback_token.cancelled() => {
+                    warn!("Upstream/Job Declarator connection dropped — attempting reconnection...");
+                    return RuntimeEvent::Fallback;
+                }
+                _ = retry_sleep => {
+                    // Only tear down the solo session when an upstream pool is reachable, so
+                    // downstream miners are not disconnected on every retry interval.
+                    if self.any_upstream_reachable().await {
+                        info!(
+                            "Periodic upstream retry: pool reachable after solo fallback, reconnecting..."
+                        );
+                        return RuntimeEvent::RetryUpstream;
+                    }
+                    info!(
+                        "Periodic upstream retry: no pool reachable, will retry in {}s",
+                        UPSTREAM_RETRY_INTERVAL_SECS
+                    );
+                }
             }
         }
+    }
+
+    /// Clears the tried/flagged marks so every upstream is attempted again on the next
+    /// bootstrap.
+    pub(super) fn reset_upstream_flags(&mut self) {
+        for entry in self.upstream_addresses.iter_mut() {
+            entry.tried_or_flagged = false;
+        }
+    }
+
+    /// Probes the configured upstream pools with a plain TCP connect.
+    async fn any_upstream_reachable(&self) -> bool {
+        for entry in &self.upstream_addresses {
+            let addr = format!("{}:{}", entry.pool_host, entry.pool_port);
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::TcpStream::connect(addr.as_str()),
+            )
+            .await
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) async fn cleanup_for_fallback(self) -> JdcRuntime<TemplateProviderReady> {

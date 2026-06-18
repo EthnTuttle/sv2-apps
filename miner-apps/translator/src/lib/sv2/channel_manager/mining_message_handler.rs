@@ -6,6 +6,7 @@ use crate::{
     },
     utils::{AGGREGATED_CHANNEL_ID, AggregatedState, aggregated_upstream_user_identity},
 };
+use ehash_core::parse_hpub_from_username;
 use stratum_apps::{
     stratum_core::{
         bitcoin::Target,
@@ -29,7 +30,7 @@ use stratum_apps::{
     },
     utils::types::{ChannelId, DownstreamId},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[cfg_attr(not(test), hotpath::measure_all)]
 impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
@@ -403,6 +404,33 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             success.channel_id,
             success.extranonce_prefix.to_owned_bytes(),
         );
+
+        // Send RegisterChannelPubkey to upstream after channel open.
+        let (upstream_channel_id, hpub_to_send) = if self.mode.is_aggregated() {
+            // In aggregated mode, use the translator's configured ehash_hpub and the real
+            // upstream channel_id (stored under AGGREGATED_CHANNEL_ID).
+            let upstream_id = self
+                .extended_channels
+                .with(&AGGREGATED_CHANNEL_ID, |ch| ch.get_channel_id())
+                .unwrap_or(success.channel_id);
+            (upstream_id, self.ehash_hpub.clone())
+        } else {
+            // In non-aggregated mode, use the hpub in the miner's user_identity if present,
+            // otherwise fall back to the translator's configured ehash_hpub.
+            let hpub =
+                parse_hpub_from_username(&user_identity).or_else(|| self.ehash_hpub.clone());
+            (success.channel_id, hpub)
+        };
+
+        if let Some(hpub) = hpub_to_send {
+            self.send_register_channel_pubkey(upstream_channel_id, &hpub)
+                .await;
+        } else {
+            debug!(
+                "No ehash_hpub available for channel_id={}, skipping RegisterChannelPubkey",
+                upstream_channel_id
+            );
+        }
 
         // In aggregated mode, serve downstream requests buffered while the upstream channel was
         // being established.

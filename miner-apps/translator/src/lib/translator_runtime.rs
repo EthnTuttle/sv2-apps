@@ -286,7 +286,8 @@ impl TranslatorRuntime<IoReady> {
                 .config
                 .downstream_difficulty_config
                 .enable_vardiff,
-        ));
+        )
+        .with_ehash_hpub(self.translator.config.parsed_ehash_hpub()));
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,

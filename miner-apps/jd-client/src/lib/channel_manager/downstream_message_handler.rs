@@ -1761,6 +1761,10 @@ impl ChannelManager {
                         .map(|channel| channel.get_full_extranonce_size())
                         .unwrap_or(SOLO_FULL_EXTRANONCE_SIZE as usize);
 
+                    // Ensure the group channel knows the correct full_extranonce_size
+                    // (may not have been set if downstream connects after upstream channel opened)
+                    data.group_channel.set_full_extranonce_size(full_extranonce_size);
+
                     let rollable_extranonce_size =
                         full_extranonce_size - extranonce_prefix.len();
 
@@ -1823,10 +1827,24 @@ impl ChannelManager {
                             .into(),
                     );
 
-                    // 2. Send last_pool_job as NewExtendedMiningJob (with adjusted channel_id)
+                    // 2. Register the pool job with the channel so validate_share can find it
                     let pool_job_id = last_pool_job.job_id;
                     let mut forwarded_job = last_pool_job;
                     forwarded_job.channel_id = extended_channel_id;
+
+                    // Register the pool job for share validation
+                    extended_channel.on_pool_job(forwarded_job.clone());
+
+                    // Set chain_tip and activate the job
+                    let prev_hash_for_channel = SetNewPrevHash {
+                        channel_id: extended_channel_id,
+                        job_id: pool_job_id,
+                        prev_hash: last_pool_prev_hash.prev_hash.clone(),
+                        min_ntime: last_pool_prev_hash.min_ntime,
+                        nbits: last_pool_prev_hash.nbits,
+                    };
+                    extended_channel.on_pool_prev_hash(prev_hash_for_channel);
+
                     messages.push(
                         (
                             downstream_id,
@@ -1890,4 +1908,34 @@ impl ChannelManager {
 
         Ok(())
     }
+}
+
+/// Computes how many bytes of extranonce the pool's coinbase template can accommodate.
+///
+/// Parses the coinbase_tx_prefix to find the scriptsig length varint and how many
+/// scriptsig bytes are already present in the prefix. The remaining space is what
+/// the extranonce must fit into.
+fn coinbase_extranonce_capacity(coinbase_tx_prefix: &[u8]) -> usize {
+    if coinbase_tx_prefix.len() < 42 {
+        return 0;
+    }
+    // version(4) + txin_count(1, assume compact) + prev_hash(32) + prev_index(4) = 41
+    let offset = 41;
+    let (scriptsig_len, varint_size) = {
+        let first = coinbase_tx_prefix[offset];
+        if first < 0xfd {
+            (first as usize, 1usize)
+        } else if first == 0xfd && coinbase_tx_prefix.len() > offset + 2 {
+            let val = u16::from_le_bytes([
+                coinbase_tx_prefix[offset + 1],
+                coinbase_tx_prefix[offset + 2],
+            ]);
+            (val as usize, 3usize)
+        } else {
+            return 0;
+        }
+    };
+    let scriptsig_start = offset + varint_size;
+    let scriptsig_bytes_in_prefix = coinbase_tx_prefix.len().saturating_sub(scriptsig_start);
+    scriptsig_len.saturating_sub(scriptsig_bytes_in_prefix)
 }

@@ -61,6 +61,13 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
             data.coinbase_outputs.clone()
         });
 
+        // In PoolMining mode, the pool provides jobs with its own coinbase layout.
+        // Template-derived jobs use a different extranonce size and must not be
+        // forwarded downstream. We still store the template above for solo fallback.
+        if get_jd_mode() == JdMode::PoolMining {
+            return Ok(());
+        }
+
         let mut coinbase_outputs = deserialize_outputs(coinbase_outputs)
             .map_err(|_| JDCError::shutdown(JDCErrorKind::ChannelManagerHasBadCoinbaseOutputs))?;
 
@@ -420,12 +427,21 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
 
+        self.channel_manager_data
+            .super_safe_lock(|data| data.cached_shares.clear());
+
+        // In PoolMining mode, store prevhash for fallback but don't propagate
+        // template-derived jobs downstream (pool provides its own jobs).
+        if get_jd_mode() == JdMode::PoolMining {
+            self.channel_manager_data.super_safe_lock(|data| {
+                data.last_new_prev_hash = Some(msg.clone().into_static());
+            });
+            return Ok(());
+        }
+
         let coinbase_outputs = self
             .channel_manager_data
             .super_safe_lock(|data| data.coinbase_outputs.clone());
-
-        self.channel_manager_data
-            .super_safe_lock(|data| data.cached_shares.clear());
 
         let outputs = deserialize_outputs(coinbase_outputs)
             .map_err(|_| JDCError::shutdown(JDCErrorKind::ChannelManagerHasBadCoinbaseOutputs))?;

@@ -121,6 +121,51 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     if get_jd_mode() == JdMode::PoolMining {
                         // In POOLMINING mode, keep the channel open for future downstreams.
                         // The pool channel is shared across all downstreams via multiplexing.
+                        // We must still rebuild the allocator and store the upstream channel
+                        // so that later downstream opens use the pool's extranonce layout.
+                        let prefix_len = msg.extranonce_prefix.len();
+                        let total_len = prefix_len as u16 + msg.extranonce_size;
+
+                        let extranonce_allocator = match ExtranonceAllocator::from_upstream_prefix(
+                            msg.extranonce_prefix.to_vec(),
+                            Vec::new(),
+                            total_len as u8,
+                            JDC_MAX_CHANNELS,
+                        ) {
+                            Ok(e) => e,
+                            Err(e) => {
+                                warn!("Failed to build extranonce allocator in PoolMining: {e:?}");
+                                self.upstream_state.set(UpstreamState::NoChannel);
+                                let close_channel = create_close_channel_msg(
+                                    msg.channel_id,
+                                    "downstream not available",
+                                );
+                                return (self.upstream_state.get(), None, None, Some(close_channel));
+                            }
+                        };
+
+                        let extranonce_prefix =
+                            ExtranoncePrefix::from_wire(msg.extranonce_prefix.to_vec())
+                                .expect("prefix length already validated by allocator");
+                        let extended_channel = ExtendedChannel::new(
+                            msg.channel_id,
+                            self.user_identity().to_string(),
+                            extranonce_prefix,
+                            Target::from_le_bytes(
+                                msg.target.inner_as_ref().try_into().unwrap(),
+                            ),
+                            0.0,
+                            true,
+                            msg.extranonce_size,
+                        );
+
+                        data.extranonce_allocator = extranonce_allocator;
+                        data.upstream_channel = Some(extended_channel);
+                        data.job_factory = Some(JobFactory::new(
+                            true,
+                            data.pool_tag_string.clone(),
+                            Some(self.miner_tag_string.clone()),
+                        ));
                         self.upstream_state.set(UpstreamState::Connected);
                         return (self.upstream_state.get(), None, None, None);
                     }
@@ -652,6 +697,12 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                         ).into());
                     }
 
+                    // Register the job with each downstream extended channel so
+                    // validate_share() can find it when shares arrive.
+                    for (_channel_id, ext_ch) in dd.extended_channels.iter_mut() {
+                        ext_ch.on_pool_job(msg_static.clone());
+                    }
+
                     // Update job_id → template_id mappings for all channels
                     if !is_future {
                         for (channel_id, _) in dd.standard_channels.iter() {
@@ -755,6 +806,11 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                             *downstream_id,
                             Mining::SetNewPrevHash(group_prev_hash),
                         ).into());
+                    }
+
+                    // Update chain_tip and activate future jobs on downstream extended channels
+                    for (_channel_id, ext_ch) in dd.extended_channels.iter_mut() {
+                        ext_ch.on_pool_prev_hash(msg_static.clone());
                     }
 
                     // Update job_id → template_id mappings for all channels
@@ -940,3 +996,4 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
         Ok(())
     }
 }
+

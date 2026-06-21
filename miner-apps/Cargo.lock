@@ -182,9 +182,9 @@ checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.6"
+version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
+checksum = "f02882884d3e1bc524fb12c79f107f6ad0e1cfd498c536ffb494301740995dfe"
 
 [[package]]
 name = "ascii"
@@ -594,9 +594,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.2.64"
+version = "1.2.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dad887fd958be91b5098c0248def011f4523ab786cd411be668777e55063501f"
+checksum = "e228eec9be7c17ccb640b59b36a5cd805ea2a564a4c5e162c2f659fea30d3b96"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -658,14 +658,12 @@ dependencies = [
 [[package]]
 name = "channels_sv2"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2050f2168c2dfe7f578f168cbdfec38cea3e70fd4cc3c97406319a227d840b17"
 dependencies = [
  "binary_sv2",
  "bitcoin",
- "mining_sv2 10.0.0",
+ "mining_sv2",
  "primitive-types",
- "template_distribution_sv2 5.1.0",
+ "template_distribution_sv2",
  "tracing",
 ]
 
@@ -792,16 +790,7 @@ dependencies = [
 
 [[package]]
 name = "common_messages_sv2"
-version = "7.1.0"
-dependencies = [
- "binary_sv2",
-]
-
-[[package]]
-name = "common_messages_sv2"
 version = "7.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09cec9c6d4a679e95778742f5a4c2b7d1012e7f7b2299382c77751f14b03406a"
 dependencies = [
  "binary_sv2",
 ]
@@ -1404,7 +1393,7 @@ name = "ehash-core"
 version = "0.1.0"
 dependencies = [
  "bech32",
- "parsers_sv2 0.3.0",
+ "parsers_sv2",
  "tracing",
 ]
 
@@ -1415,7 +1404,7 @@ dependencies = [
  "binary_sv2",
  "framing_sv2",
  "hex",
- "parsers_sv2 0.3.0",
+ "parsers_sv2",
 ]
 
 [[package]]
@@ -1493,15 +1482,6 @@ checksum = "0206175f82b8d6bf6652ff7d71a1e27fd2e4efde587fd368662814d6ec1d9ce0"
 [[package]]
 name = "extensions_sv2"
 version = "0.1.0"
-dependencies = [
- "binary_sv2",
-]
-
-[[package]]
-name = "extensions_sv2"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52676d4f06dcff3e023691931244c6502adc100c2071fd55e05086f9a984613f"
 dependencies = [
  "binary_sv2",
 ]
@@ -1802,17 +1782,15 @@ dependencies = [
 [[package]]
 name = "handlers_sv2"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ece351b3dd7d7337616b32462ed2192632cd0f28a775306f8bfbd644645bbc77"
 dependencies = [
  "binary_sv2",
- "common_messages_sv2 7.2.0",
- "extensions_sv2 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "common_messages_sv2",
+ "extensions_sv2",
  "framing_sv2",
- "job_declaration_sv2 8.0.0",
- "mining_sv2 10.0.0",
- "parsers_sv2 0.4.0",
- "template_distribution_sv2 5.1.0",
+ "job_declaration_sv2",
+ "mining_sv2",
+ "parsers_sv2",
+ "template_distribution_sv2",
  "trait-variant",
 ]
 
@@ -2686,16 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "job_declaration_sv2"
-version = "7.0.0"
-dependencies = [
- "binary_sv2",
-]
-
-[[package]]
-name = "job_declaration_sv2"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24d760aae038f0e9043aee6f4b643202738bd8d8dd20a6676d11912a2440267c"
 dependencies = [
  "binary_sv2",
 ]
@@ -2775,9 +2744,9 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.32"
+version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "953f07c43838f8e6f9758cab68bf5bed85465e7587ebe0b823f1bcd81978ad3a"
+checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "loom"
@@ -2864,16 +2833,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "mining_sv2"
-version = "9.0.0"
-dependencies = [
- "binary_sv2",
-]
-
-[[package]]
-name = "mining_sv2"
 version = "10.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fea0f8e36ef24a871ef3553e06d0c2eb5a619a1b1e8b8aad223193295b2cbd4"
 dependencies = [
  "binary_sv2",
 ]
@@ -3472,30 +3432,15 @@ dependencies = [
 
 [[package]]
 name = "parsers_sv2"
-version = "0.3.0"
-dependencies = [
- "binary_sv2",
- "common_messages_sv2 7.1.0",
- "extensions_sv2 0.1.0",
- "framing_sv2",
- "job_declaration_sv2 7.0.0",
- "mining_sv2 9.0.0",
- "template_distribution_sv2 5.0.0",
-]
-
-[[package]]
-name = "parsers_sv2"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e55f8826427373189222842066b5cfde043ac4de4a7b2798aead79536f5d5b8"
 dependencies = [
  "binary_sv2",
- "common_messages_sv2 7.2.0",
- "extensions_sv2 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "common_messages_sv2",
+ "extensions_sv2",
  "framing_sv2",
- "job_declaration_sv2 8.0.0",
- "mining_sv2 10.0.0",
- "template_distribution_sv2 5.1.0",
+ "job_declaration_sv2",
+ "mining_sv2",
+ "template_distribution_sv2",
 ]
 
 [[package]]
@@ -4652,37 +4597,33 @@ dependencies = [
 [[package]]
 name = "stratum-core"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "162e6ce7fdb4e8f33e94da6c6fdaadc45dbb77a565d64015087886768c0e99ec"
 dependencies = [
  "binary_sv2",
  "bitcoin",
  "buffer_sv2",
  "channels_sv2",
  "codec_sv2",
- "common_messages_sv2 7.2.0",
- "extensions_sv2 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "common_messages_sv2",
+ "extensions_sv2",
  "framing_sv2",
  "handlers_sv2",
- "job_declaration_sv2 8.0.0",
- "mining_sv2 10.0.0",
+ "job_declaration_sv2",
+ "mining_sv2",
  "noise_sv2",
- "parsers_sv2 0.4.0",
+ "parsers_sv2",
  "stratum_translation",
  "sv1_api",
- "template_distribution_sv2 5.1.0",
+ "template_distribution_sv2",
 ]
 
 [[package]]
 name = "stratum_translation"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a689aca75104102bcb429ffcd24e7db212ff39b93169d5176ff343e13277efd8"
 dependencies = [
  "binary_sv2",
  "bitcoin",
  "channels_sv2",
- "mining_sv2 10.0.0",
+ "mining_sv2",
  "sv1_api",
  "tracing",
 ]
@@ -4723,8 +4664,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sv1_api"
 version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ea5d22a54f23a0f2a4142aeb035f9ce3e5c7907fe9e2aca25124b731e770cc8"
 dependencies = [
  "binary_sv2",
  "bitcoin_hashes 0.3.2",
@@ -4815,16 +4754,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "template_distribution_sv2"
-version = "5.0.0"
-dependencies = [
- "binary_sv2",
-]
-
-[[package]]
-name = "template_distribution_sv2"
 version = "5.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9ad901d1a8d444eaa55b758e11314182d5799fa70060d40f6409e5fbe525d14"
 dependencies = [
  "binary_sv2",
 ]
@@ -6184,15 +6114,3 @@ dependencies = [
  "log",
  "simd-adler32",
 ]
-
-[[patch.unused]]
-name = "channels_sv2"
-version = "6.0.0"
-
-[[patch.unused]]
-name = "handlers_sv2"
-version = "0.3.0"
-
-[[patch.unused]]
-name = "stratum-core"
-version = "0.4.0"

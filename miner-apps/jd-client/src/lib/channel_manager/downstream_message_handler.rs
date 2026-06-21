@@ -1768,7 +1768,7 @@ impl ChannelManager {
                     let rollable_extranonce_size =
                         full_extranonce_size - extranonce_prefix.len();
 
-                    let extended_channel =
+                    let mut extended_channel =
                         match ExtendedChannel::new_for_job_declaration_client(
                             extended_channel_id,
                             user_identity.to_string(),

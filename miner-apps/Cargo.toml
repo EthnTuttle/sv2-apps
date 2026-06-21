@@ -27,24 +27,14 @@ serde_json = { version = "1.0.64", default-features = false, features = ["alloc"
 tracing = "0.1"
 quickcheck = ">= 1.0.3, < 1.1"
 
-# Patch crates.io binary_sv2 and framing_sv2 to our local fork so that EhashMessage trait
-# implementations (in ehash-sv2, which uses the local fork) satisfy the trait bounds required
-# by stratum-apps (via stratum-core 0.3.0, which uses binary_sv2 "^5.0.0").
+# Patch all stratum crates to use our local fork (ehash support, PoolMining share validation)
 [patch.crates-io]
 binary_sv2 = { path = "../../stratum/sv2/binary-sv2" }
-buffer_sv2 = { path = "../../stratum/sv2/buffer-sv2" }
-framing_sv2 = { path = "../../stratum/sv2/framing-sv2" }
-codec_sv2 = { path = "../../stratum/sv2/codec-sv2" }
-noise_sv2 = { path = "../../stratum/sv2/noise-sv2" }
-
-# Patch stratum crates to use our local fork with ehash support (CompressedPubKey type)
-[patch."https://github.com/stratum-mining/stratum"]
-binary_sv2 = { path = "../../stratum/sv2/binary-sv2" }
 derive_codec_sv2 = { path = "../../stratum/sv2/binary-sv2/derive_codec" }
+buffer_sv2 = { path = "../../stratum/sv2/buffer-sv2" }
 framing_sv2 = { path = "../../stratum/sv2/framing-sv2" }
 codec_sv2 = { path = "../../stratum/sv2/codec-sv2" }
 noise_sv2 = { path = "../../stratum/sv2/noise-sv2" }
-buffer_sv2 = { path = "../../stratum/sv2/buffer-sv2" }
 common_messages_sv2 = { path = "../../stratum/sv2/subprotocols/common-messages" }
 mining_sv2 = { path = "../../stratum/sv2/subprotocols/mining" }
 job_declaration_sv2 = { path = "../../stratum/sv2/subprotocols/job-declaration" }

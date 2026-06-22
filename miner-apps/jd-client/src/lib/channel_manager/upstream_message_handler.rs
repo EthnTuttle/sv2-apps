@@ -703,9 +703,6 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                 messages.push((downstream_id, Mining::NewExtendedMiningJob(forwarded_job)).into());
             }
 
-            // Update job_id → template_id mappings for all channels
-            if !is_future {
-<<<<<<< HEAD
                 downstream.standard_channels.for_each(|channel_id, _| {
                     self.downstream_channel_id_and_job_id_to_template_id.insert(
                         (downstream_id, channel_id, pool_job_id).into(),
@@ -717,57 +714,14 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                         (downstream_id, channel_id, pool_job_id).into(),
                         synthetic_template_id,
                     );
-=======
-                data.template_id_to_upstream_job_id
-                    .insert(synthetic_template_id, pool_job_id);
-            }
-
-            let mut messages: Vec<RouteMessageTo> = Vec::new();
-
-            for (downstream_id, downstream) in data.downstream.iter_mut() {
-                let downstream_messages = downstream.downstream_data.super_safe_lock(|dd| {
-                    let mut msgs: Vec<RouteMessageTo> = Vec::new();
-
-                    let requires_standard_jobs = dd.require_std_job;
-                    let empty_group_channel = dd.group_channel.is_empty();
-
-                    // Forward NewExtendedMiningJob to group channel (non-standard-job downstreams)
-                    if !requires_standard_jobs && !empty_group_channel {
-                        let group_channel_id = dd.group_channel.get_group_channel_id();
-                        let mut forwarded_job = msg_static.clone();
-                        forwarded_job.channel_id = group_channel_id;
-                        msgs.push((
-                            *downstream_id,
-                            Mining::NewExtendedMiningJob(forwarded_job),
-                        ).into());
-                    }
-
-                    // Register the job with each downstream extended channel so
-                    // validate_share() can find it when shares arrive.
-                    for (_channel_id, ext_ch) in dd.extended_channels.iter_mut() {
-                        ext_ch.on_pool_job(msg_static.clone());
-                    }
-
-                    // Update job_id → template_id mappings for all channels
-                    if !is_future {
-                        for (channel_id, _) in dd.standard_channels.iter() {
-                            data.downstream_channel_id_and_job_id_to_template_id.insert(
-                                (*downstream_id, *channel_id, pool_job_id).into(),
-                                synthetic_template_id,
-                            );
-                        }
-                        for (channel_id, _) in dd.extended_channels.iter() {
-                            data.downstream_channel_id_and_job_id_to_template_id.insert(
-                                (*downstream_id, *channel_id, pool_job_id).into(),
-                                synthetic_template_id,
-                            );
-                        }
-                    }
-
-                    msgs
->>>>>>> c63dd3b2 (fix(jdc): PoolMining extranonce and share validation)
                 });
             }
+
+            // Register the job with each downstream extended channel so
+            // validate_share() can find it when shares arrive.
+            downstream.extended_channels.for_each_mut(|_channel_id, ext_ch| {
+                ext_ch.on_pool_job(msg_static.clone());
+            });
         });
 
         for message in messages {
@@ -837,7 +791,6 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                 .with(|gc| (gc.get_group_channel_id(), gc.is_empty()))
                 .unwrap_or((0, true));
 
-<<<<<<< HEAD
             // Forward SetNewPrevHash to group channel (non-standard-job downstreams)
             if !requires_standard_jobs && !empty_group_channel {
                 let group_prev_hash = SetNewPrevHash {
@@ -848,59 +801,6 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     nbits: msg_static.nbits,
                 };
                 messages.push((downstream_id, Mining::SetNewPrevHash(group_prev_hash)).into());
-=======
-            // Map synthetic template_id → upstream job_id
-            data.template_id_to_upstream_job_id
-                .insert(synthetic_template_id, pool_job_id);
-
-            let mut messages: Vec<RouteMessageTo> = Vec::new();
-
-            for (downstream_id, downstream) in data.downstream.iter_mut() {
-                let downstream_messages = downstream.downstream_data.super_safe_lock(|dd| {
-                    let mut msgs: Vec<RouteMessageTo> = Vec::new();
-
-                    let requires_standard_jobs = dd.require_std_job;
-                    let empty_group_channel = dd.group_channel.is_empty();
-
-                    // Forward SetNewPrevHash to group channel (non-standard-job downstreams)
-                    if !requires_standard_jobs && !empty_group_channel {
-                        let group_channel_id = dd.group_channel.get_group_channel_id();
-                        let group_prev_hash = SetNewPrevHash {
-                            channel_id: group_channel_id,
-                            job_id: pool_job_id,
-                            prev_hash: msg_static.prev_hash.clone(),
-                            min_ntime: msg_static.min_ntime,
-                            nbits: msg_static.nbits,
-                        };
-                        msgs.push((
-                            *downstream_id,
-                            Mining::SetNewPrevHash(group_prev_hash),
-                        ).into());
-                    }
-
-                    // Update chain_tip and activate future jobs on downstream extended channels
-                    for (_channel_id, ext_ch) in dd.extended_channels.iter_mut() {
-                        ext_ch.on_pool_prev_hash(msg_static.clone());
-                    }
-
-                    // Update job_id → template_id mappings for all channels
-                    for (channel_id, _) in dd.standard_channels.iter() {
-                        data.downstream_channel_id_and_job_id_to_template_id.insert(
-                            (*downstream_id, *channel_id, pool_job_id).into(),
-                            synthetic_template_id,
-                        );
-                    }
-                    for (channel_id, _) in dd.extended_channels.iter() {
-                        data.downstream_channel_id_and_job_id_to_template_id.insert(
-                            (*downstream_id, *channel_id, pool_job_id).into(),
-                            synthetic_template_id,
-                        );
-                    }
-
-                    msgs
-                });
-                messages.extend(downstream_messages);
->>>>>>> c63dd3b2 (fix(jdc): PoolMining extranonce and share validation)
             }
 
             // Update job_id → template_id mappings for all channels
@@ -915,6 +815,11 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                     (downstream_id, channel_id, pool_job_id).into(),
                     synthetic_template_id,
                 );
+            });
+
+            // Update chain_tip and activate future jobs on downstream extended channels.
+            downstream.extended_channels.for_each_mut(|_channel_id, ext_ch| {
+                ext_ch.on_pool_prev_hash(msg_static.clone());
             });
         });
 

@@ -466,30 +466,19 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
     ) -> Result<(), Self::Error> {
         info!("Received: {}", msg);
 
-<<<<<<< HEAD
-        let outputs = deserialize_outputs(self.coinbase_outputs.get().map_err(JDCError::shutdown)?)
-=======
-        self.channel_manager_data
-            .super_safe_lock(|data| data.cached_shares.clear());
+        self.cached_shares.clear();
 
         // In PoolMining mode, store prevhash for fallback but don't propagate
         // template-derived jobs downstream (pool provides its own jobs).
         if get_jd_mode() == JdMode::PoolMining {
-            self.channel_manager_data.super_safe_lock(|data| {
-                data.last_new_prev_hash = Some(msg.clone().into_static());
-            });
+            self.last_new_prev_hash
+                .set(Some(msg.clone().into_static()))
+                .map_err(JDCError::shutdown)?;
             return Ok(());
         }
 
-        let coinbase_outputs = self
-            .channel_manager_data
-            .super_safe_lock(|data| data.coinbase_outputs.clone());
-
-        let outputs = deserialize_outputs(coinbase_outputs)
->>>>>>> c63dd3b2 (fix(jdc): PoolMining extranonce and share validation)
+        let outputs = deserialize_outputs(self.coinbase_outputs.get().map_err(JDCError::shutdown)?)
             .map_err(|_| JDCError::shutdown(JDCErrorKind::ChannelManagerHasBadCoinbaseOutputs))?;
-
-        self.cached_shares.clear();
 
         self.upstream_channel
             .with(|upstream_channel| {

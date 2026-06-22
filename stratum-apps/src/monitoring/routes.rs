@@ -30,6 +30,7 @@ pub mod segments {
     pub const CLIENT_CHANNELS: &str = "/clients/{client_id}/channels";
     pub const SV1_CLIENTS: &str = "/sv1/clients";
     pub const SV1_CLIENT_BY_ID: &str = "/sv1/clients/{client_id}";
+    pub const IROH: &str = "/iroh";
 }
 
 // ── Full paths under /api/v1 ────────────────────────────────────────
@@ -40,6 +41,7 @@ pub const SERVER: &str = "/api/v1/server";
 pub const SERVER_CHANNELS: &str = "/api/v1/server/channels";
 pub const CLIENTS: &str = "/api/v1/clients";
 pub const SV1_CLIENTS: &str = "/api/v1/sv1/clients";
+pub const IROH: &str = "/api/v1/iroh";
 
 // Templated full paths (with `{client_id}` placeholder) — used in API
 // listings exposed by the root endpoint and anywhere a human-readable

@@ -22,9 +22,9 @@ pub use client::{
     Sv2ClientsMonitoring, Sv2ClientsSummary,
 };
 pub use http_server::{
-    ErrorResponse, HealthResponse, MonitoringServer, RootResponse, ServerChannelsResponse,
-    ServerResponse, Sv1ClientsResponse, Sv2ClientChannelsResponse, Sv2ClientResponse,
-    Sv2ClientsResponse,
+    ErrorResponse, HealthResponse, IrohInfoResponse, MonitoringServer, RootResponse,
+    ServerChannelsResponse, ServerResponse, Sv1ClientsResponse, Sv2ClientChannelsResponse,
+    Sv2ClientResponse, Sv2ClientsResponse,
 };
 pub use server::{
     ServerExtendedChannelInfo, ServerInfo, ServerMonitoring, ServerStandardChannelInfo,

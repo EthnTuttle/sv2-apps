@@ -92,6 +92,7 @@ struct ServerState {
     cache: Arc<SnapshotCache>,
     start_time: u64,
     metrics: PrometheusMetrics,
+    iroh_node_id: Option<String>,
 }
 
 const DEFAULT_LIMIT: usize = 25;
@@ -184,6 +185,7 @@ impl MonitoringServer {
                 cache,
                 start_time,
                 metrics,
+                iroh_node_id: None,
             },
         })
     }
@@ -218,6 +220,12 @@ impl MonitoringServer {
         self.state.cache = cache;
 
         Ok(self)
+    }
+
+    /// Set the Iroh node ID to expose via `/api/v1/iroh`.
+    pub fn with_iroh_node_id(mut self, node_id: String) -> Self {
+        self.state.iroh_node_id = Some(node_id);
+        self
     }
 
     /// Run the monitoring server until the shutdown signal completes
@@ -269,7 +277,8 @@ impl MonitoringServer {
             .route(
                 routes::segments::SV1_CLIENT_BY_ID,
                 get(handle_sv1_client_by_id),
-            );
+            )
+            .route(routes::segments::IROH, get(handle_iroh));
 
         let app = Router::new()
             .route(routes::ROOT, get(handle_root))
@@ -843,6 +852,19 @@ async fn handle_prometheus_metrics(State(state): State<ServerState>) -> Response
     }
 }
 
+/// Response from GET /api/v1/iroh
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IrohInfoResponse {
+    pub node_id: String,
+}
+
+async fn handle_iroh(State(state): State<ServerState>) -> Response {
+    match state.iroh_node_id {
+        Some(node_id) => Json(IrohInfoResponse { node_id }).into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,6 +1051,7 @@ mod tests {
             cache,
             start_time,
             metrics,
+            iroh_node_id: None,
         };
 
         let api_v1 = Router::new()
@@ -1592,6 +1615,7 @@ mod tests {
             cache: cache.clone(),
             start_time,
             metrics,
+            iroh_node_id: None,
         };
 
         let app = Router::new()

@@ -235,7 +235,7 @@ impl JobDeclaratorClient {
                 monitoring_addr
             );
 
-            let monitoring_server = match stratum_apps::monitoring::MonitoringServer::new(
+            let mut monitoring_server = match stratum_apps::monitoring::MonitoringServer::new(
                 monitoring_addr,
                 Some(Arc::new(channel_manager.clone())), // SV2 channels opened with servers
                 Some(Arc::new(channel_manager.clone())), // SV2 channels opened with clients
@@ -249,6 +249,26 @@ impl JobDeclaratorClient {
                     None
                 }
             };
+
+            #[cfg(feature = "iroh-transport")]
+            if let Some(iroh_config) = self.config.iroh_downstream() {
+                if iroh_config.enabled {
+                    let key_path = iroh_config
+                        .secret_key_path
+                        .clone()
+                        .unwrap_or_else(|| std::path::PathBuf::from("./jdc-iroh-secret.ed25519"));
+                    match iroh_admin::read_node_id_from_key(&key_path) {
+                        Ok(node_id) => {
+                            if let Some(server) = monitoring_server.take() {
+                                monitoring_server = Some(server.with_iroh_node_id(node_id));
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Could not read Iroh node_id for monitoring");
+                        }
+                    }
+                }
+            }
 
             if let Some(monitoring_server) = monitoring_server {
                 // Create shutdown signal using cancellation token

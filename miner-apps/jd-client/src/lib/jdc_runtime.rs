@@ -264,6 +264,7 @@ impl<State> JdcRuntime<State> {
                     *config.authority_secret_key(),
                     config.cert_validity_sec(),
                     iroh_config,
+                    self.jd_client.iroh_admission.clone(),
                     task_manager,
                     cancellation_token.clone(),
                     fallback_coordinator,

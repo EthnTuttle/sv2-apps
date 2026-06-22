@@ -348,6 +348,46 @@ impl DownstreamDifficultyConfig {
     }
 }
 
+/// Parse an `ehash-pair://` invitation URI into its components.
+///
+/// Returns `(node_id, pair_token, authority_pubkey)` on success.
+///
+/// The URI format matches the one produced by `jd-client`'s `iroh_admin` module:
+///   `ehash-pair://<jdc_node_id>/<pair_token>/<authority_pubkey>`
+#[cfg(feature = "iroh-transport")]
+pub fn parse_pair_invitation(uri: &str) -> Result<(String, String, String), String> {
+    let stripped = uri
+        .strip_prefix("ehash-pair://")
+        .ok_or_else(|| "URI must start with ehash-pair://".to_string())?;
+
+    let parts: Vec<&str> = stripped.split('/').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "expected 3 path segments (node_id/token/pubkey), got {}",
+            parts.len()
+        ));
+    }
+
+    let node_id = parts[0].to_string();
+    let pair_token = parts[1].to_string();
+    let authority_pubkey = parts[2].to_string();
+
+    if node_id.is_empty() {
+        return Err("node_id cannot be empty".to_string());
+    }
+    if pair_token.len() != 64 {
+        return Err(format!(
+            "pair token must be 64 hex chars, got {}",
+            pair_token.len()
+        ));
+    }
+    if authority_pubkey.is_empty() {
+        return Err("authority_pubkey cannot be empty".to_string());
+    }
+
+    Ok((node_id, pair_token, authority_pubkey))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,5 +771,46 @@ mod max_past_jobs_tests {
             }
         }
         assert!(checked > 0, "no examples found — the test would be vacuous");
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    mod pair_invitation {
+        use super::super::parse_pair_invitation;
+
+        #[test]
+        fn roundtrip_valid_uri() {
+            let token = "a".repeat(64);
+            let uri = format!(
+                "ehash-pair://k51qzi5uqu5dlnodeidsomething/{}/9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72",
+                token
+            );
+            let (node_id, pair_token, pubkey) = parse_pair_invitation(&uri).unwrap();
+            assert_eq!(node_id, "k51qzi5uqu5dlnodeidsomething");
+            assert_eq!(pair_token, token);
+            assert_eq!(pubkey, "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72");
+        }
+
+        #[test]
+        fn rejects_bad_prefix() {
+            assert!(parse_pair_invitation("http://foo/bar/baz").is_err());
+        }
+
+        #[test]
+        fn rejects_wrong_segment_count() {
+            assert!(parse_pair_invitation("ehash-pair://a/b").is_err());
+            assert!(parse_pair_invitation("ehash-pair://a/b/c/d").is_err());
+        }
+
+        #[test]
+        fn rejects_bad_token_length() {
+            assert!(parse_pair_invitation("ehash-pair://node/short/pubkey").is_err());
+        }
+
+        #[test]
+        fn rejects_empty_node_id() {
+            let token = "a".repeat(64);
+            let uri = format!("ehash-pair:///{}/pubkey", token);
+            assert!(parse_pair_invitation(&uri).is_err());
+        }
     }
 }

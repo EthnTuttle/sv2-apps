@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use jd_client_sv2::{config::JobDeclaratorClientConfig, error::JDCErrorKind};
 use stratum_apps::config_helpers::load_config;
 
@@ -19,6 +19,15 @@ pub struct Args {
         help = "Path to the log file. If not set, logs will only be written to stdout."
     )]
     pub log_file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Print the iroh NodeId for this JDC instance and exit.
+    NodeId,
 }
 
 /// Comma-separated list fields of [`JobDeclaratorClientConfig`] (see `load_config`).

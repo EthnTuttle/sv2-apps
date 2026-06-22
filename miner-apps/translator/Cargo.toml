@@ -39,13 +39,14 @@ hex = "0.4.3"
 hotpath = "0.14.0"
 ehash-core = { path = "../../../../crates/ehash-core" }
 ehash-sv2 = { path = "../../../../crates/ehash-sv2" }
+toml_edit = { version = "0.22", optional = true }
 
 [features]
 default = ["monitoring"]
 monitoring = ["stratum-apps/asic-rs-telemetry"]
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
-iroh-transport = ["stratum-apps/iroh-transport", "dep:async-trait"]
+iroh-transport = ["stratum-apps/iroh-transport", "dep:async-trait", "dep:toml_edit"]
 developer_mode = []
 
 

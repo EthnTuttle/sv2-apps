@@ -93,6 +93,7 @@ iroh-transport = [
     "dep:iroh-mainline-address-lookup",
     "dep:arc-swap",
     "dep:data-encoding",
+    "dep:serde_json",
     "network",
 ]
 
@@ -102,7 +103,7 @@ iroh-transport = [
 iroh-transport-monitoring = ["iroh-transport", "monitoring"]
 
 # Protocol features passed through to stratum-core
-sv1 = ["stratum-core/sv1", "stratum-core/translation", "tokio-util", "serde_json"]
+sv1 = ["stratum-core/sv1", "stratum-core/translation", "tokio-util", "dep:serde_json"]
 with_buffer_pool = ["stratum-core/with_buffer_pool"]
 
 # Convenience feature bundles for different role types

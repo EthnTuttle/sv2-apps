@@ -16,6 +16,8 @@ pub mod config;
 mod downstream;
 pub mod ehash_mint;
 pub mod error;
+#[cfg(feature = "iroh-transport")]
+pub mod iroh_admin;
 mod io_task;
 pub mod jd_mode;
 mod jdc_runtime;
@@ -34,6 +36,8 @@ pub struct JobDeclaratorClient {
     cancellation_token: CancellationToken,
     shutdown_notify: Arc<Notify>,
     is_alive: Arc<AtomicBool>,
+    #[cfg(feature = "iroh-transport")]
+    iroh_admission: stratum_apps::network_helpers::iroh::admission::AdmissionHandle,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -45,6 +49,10 @@ impl JobDeclaratorClient {
             cancellation_token: CancellationToken::new(),
             shutdown_notify: Arc::new(Notify::new()),
             is_alive: Arc::new(AtomicBool::new(true)),
+            #[cfg(feature = "iroh-transport")]
+            iroh_admission: stratum_apps::network_helpers::iroh::admission::AdmissionHandle::pair_then_allowlist(
+                std::collections::BTreeSet::new(),
+            ),
         }
     }
 
@@ -56,6 +64,35 @@ impl JobDeclaratorClient {
         self.is_alive.store(false, Ordering::Release);
         self.cancellation_token.cancel();
         self.shutdown_notify.notify_waiters();
+    }
+
+    /// Generate a pair invitation for a remote translator.
+    ///
+    /// Returns an `ehash-pair://` URI that the translator can consume to pair
+    /// with this JDC over Iroh.
+    #[cfg(feature = "iroh-transport")]
+    pub async fn generate_pair_invitation(&self) -> Result<String, String> {
+        let iroh_config = self
+            .config
+            .iroh_downstream()
+            .ok_or_else(|| "iroh downstream not configured".to_string())?;
+
+        let invitation = iroh_admin::generate_pair_invitation(
+            iroh_config,
+            &self.iroh_admission,
+            &self.config.authority_public_key().to_string(),
+        )
+        .await?;
+
+        Ok(invitation.to_uri())
+    }
+
+    /// Returns a clone of the iroh admission handle (for monitoring endpoints).
+    #[cfg(feature = "iroh-transport")]
+    pub fn iroh_admission(
+        &self,
+    ) -> stratum_apps::network_helpers::iroh::admission::AdmissionHandle {
+        self.iroh_admission.clone()
     }
 
     /// Starts the main event loop for the Job Declarator Client (JDC).

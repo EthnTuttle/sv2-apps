@@ -84,6 +84,9 @@ impl TranslatorSv2 {
     ///    termination.
     pub async fn start(&self) -> Result<(), TproxyErrorKind> {
         info!("Starting Translator Proxy...");
+        if let Some(upstream) = self.config.upstreams.first() {
+            info!("User identity (hpub): {}", upstream.user_identity);
+        }
 
         let runtime = match TranslatorRuntime::<Init>::new(self.clone()).await {
             Ok(runtime) => runtime,

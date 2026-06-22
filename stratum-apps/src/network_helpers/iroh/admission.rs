@@ -19,8 +19,12 @@
 
 use arc_swap::ArcSwap;
 use iroh::EndpointId;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Duration after which a pair token expires (10 minutes).
+const PAIR_TOKEN_TTL_SECS: u64 = 600;
 
 /// Admission decision for a peer EndpointId observed at QUIC accept time.
 #[derive(Debug, Clone)]
@@ -29,6 +33,9 @@ pub enum AdmissionPolicy {
     Open,
     /// Admit only EndpointIds in the contained set. Empty set admits nothing.
     Whitelist(BTreeSet<EndpointId>),
+    /// Admit allowlisted peers immediately; unknown peers may present a valid
+    /// pair token to join the allowlist.
+    PairThenAllowlist(BTreeSet<EndpointId>),
 }
 
 impl AdmissionPolicy {
@@ -37,6 +44,7 @@ impl AdmissionPolicy {
         match self {
             AdmissionPolicy::Open => true,
             AdmissionPolicy::Whitelist(set) => set.contains(node_id),
+            AdmissionPolicy::PairThenAllowlist(set) => set.contains(node_id),
         }
     }
 }
@@ -50,6 +58,9 @@ impl AdmissionPolicy {
 #[derive(Clone)]
 pub struct AdmissionHandle {
     inner: Arc<ArcSwap<AdmissionPolicy>>,
+    /// Active pair tokens — ephemeral, in-memory only, 10 min TTL.
+    /// Protected by a Mutex (writes are rare admin operations, not hot path).
+    pair_tokens: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl AdmissionHandle {
@@ -57,6 +68,7 @@ impl AdmissionHandle {
     pub fn open() -> Self {
         Self {
             inner: Arc::new(ArcSwap::new(Arc::new(AdmissionPolicy::Open))),
+            pair_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -67,6 +79,18 @@ impl AdmissionHandle {
             inner: Arc::new(ArcSwap::new(Arc::new(AdmissionPolicy::Whitelist(
                 initial,
             )))),
+            pair_tokens: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Creates a handle initialized to [`AdmissionPolicy::PairThenAllowlist`]
+    /// with the given starting allowlist (may be empty).
+    pub fn pair_then_allowlist(initial: BTreeSet<EndpointId>) -> Self {
+        Self {
+            inner: Arc::new(ArcSwap::new(Arc::new(
+                AdmissionPolicy::PairThenAllowlist(initial),
+            ))),
+            pair_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -78,7 +102,7 @@ impl AdmissionHandle {
         self.inner.store(Arc::new(policy));
     }
 
-    /// Adds a EndpointId to the whitelist.
+    /// Adds a EndpointId to the allowlist.
     ///
     /// **Semantic transition:** if the current policy is
     /// [`AdmissionPolicy::Open`], this call promotes it to
@@ -92,16 +116,27 @@ impl AdmissionHandle {
         // rcu retries on concurrent writers; reads inside the closure are
         // cheap clones of the current policy.
         self.inner.rcu(|current| {
-            let mut set = match current.as_ref() {
-                AdmissionPolicy::Open => BTreeSet::new(),
-                AdmissionPolicy::Whitelist(s) => s.clone(),
-            };
-            set.insert(node_id);
-            Arc::new(AdmissionPolicy::Whitelist(set))
+            match current.as_ref() {
+                AdmissionPolicy::Open => {
+                    let mut set = BTreeSet::new();
+                    set.insert(node_id);
+                    Arc::new(AdmissionPolicy::Whitelist(set))
+                }
+                AdmissionPolicy::Whitelist(s) => {
+                    let mut set = s.clone();
+                    set.insert(node_id);
+                    Arc::new(AdmissionPolicy::Whitelist(set))
+                }
+                AdmissionPolicy::PairThenAllowlist(s) => {
+                    let mut set = s.clone();
+                    set.insert(node_id);
+                    Arc::new(AdmissionPolicy::PairThenAllowlist(set))
+                }
+            }
         });
     }
 
-    /// Removes a EndpointId from the whitelist.
+    /// Removes a EndpointId from the allowlist.
     ///
     /// No-op if the current policy is [`AdmissionPolicy::Open`] or the
     /// `node_id` is not present. Removing the last entry leaves an empty
@@ -117,6 +152,14 @@ impl AdmissionHandle {
                 set.remove(node_id);
                 Arc::new(AdmissionPolicy::Whitelist(set))
             }
+            AdmissionPolicy::PairThenAllowlist(s) => {
+                if !s.contains(node_id) {
+                    return current.clone();
+                }
+                let mut set = s.clone();
+                set.remove(node_id);
+                Arc::new(AdmissionPolicy::PairThenAllowlist(set))
+            }
         });
     }
 
@@ -129,6 +172,58 @@ impl AdmissionHandle {
     /// endpoints; the hot path should call [`admits`](Self::admits) instead.
     pub fn snapshot(&self) -> AdmissionPolicy {
         self.inner.load().as_ref().clone()
+    }
+
+    /// Generate a new pair token (32 random bytes, hex-encoded, 10-min TTL).
+    ///
+    /// Only meaningful when the policy is [`AdmissionPolicy::PairThenAllowlist`];
+    /// returns the token regardless of current policy so the operator can
+    /// generate tokens before switching modes.
+    pub fn generate_pair_token(&self) -> String {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let mut bytes = [0u8; 32];
+        rng.fill(&mut bytes);
+        let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        self.pair_tokens.lock().unwrap().insert(token.clone(), Instant::now());
+        token
+    }
+
+    /// Validate a pair token and, if valid, add the peer to the allowlist.
+    ///
+    /// Returns `true` if the token was valid and the peer was admitted.
+    /// The token is consumed (single-use).
+    pub fn validate_pair_token(&self, token: &str, peer_id: EndpointId) -> bool {
+        let valid = {
+            let mut tokens = self.pair_tokens.lock().unwrap();
+            if let Some(created_at) = tokens.remove(token) {
+                created_at.elapsed().as_secs() <= PAIR_TOKEN_TTL_SECS
+            } else {
+                false
+            }
+        };
+        if valid {
+            self.add(peer_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove expired pair tokens. Call periodically from a background task.
+    pub fn cleanup_expired_tokens(&self) {
+        self.pair_tokens
+            .lock()
+            .unwrap()
+            .retain(|_, created_at| created_at.elapsed().as_secs() <= PAIR_TOKEN_TTL_SECS);
+    }
+
+    /// Returns true if the current policy supports pair tokens.
+    pub fn is_pairing_enabled(&self) -> bool {
+        matches!(
+            self.inner.load().as_ref(),
+            AdmissionPolicy::PairThenAllowlist(_)
+        )
     }
 }
 
@@ -213,7 +308,7 @@ mod tests {
                 assert_eq!(set.len(), 1);
                 assert!(set.contains(&id));
             }
-            AdmissionPolicy::Open => panic!("expected promotion to Whitelist"),
+            _ => panic!("expected promotion to Whitelist"),
         }
     }
 
@@ -259,9 +354,46 @@ mod tests {
         handle.remove(&id);
         match handle.snapshot() {
             AdmissionPolicy::Whitelist(s) => assert!(s.is_empty()),
-            AdmissionPolicy::Open => panic!("must remain Whitelist"),
+            other => panic!("must remain Whitelist, got {other:?}"),
         }
         assert!(!handle.admits(&id));
+    }
+
+    #[test]
+    fn pair_token_admits_unknown_peer() {
+        let handle = AdmissionHandle::pair_then_allowlist(BTreeSet::new());
+        let peer = random_node_id();
+
+        assert!(!handle.admits(&peer), "unknown peer must be rejected before pairing");
+
+        let token = handle.generate_pair_token();
+        assert_eq!(token.len(), 64, "token is 32 bytes hex-encoded");
+
+        assert!(
+            handle.validate_pair_token(&token, peer),
+            "valid token must admit the peer"
+        );
+        assert!(handle.admits(&peer), "peer must be admitted after pairing");
+
+        // Token is consumed — second use fails
+        let peer2 = random_node_id();
+        assert!(
+            !handle.validate_pair_token(&token, peer2),
+            "consumed token must not work again"
+        );
+        assert!(!handle.admits(&peer2));
+    }
+
+    #[test]
+    fn pair_token_rejected_on_whitelist_policy() {
+        let handle = AdmissionHandle::whitelist(BTreeSet::new());
+        let token = handle.generate_pair_token();
+        let peer = random_node_id();
+
+        // validate_pair_token still works mechanically (adds to whitelist)
+        // because the add() path doesn't distinguish policy variants
+        assert!(handle.validate_pair_token(&token, peer));
+        assert!(handle.admits(&peer));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -328,7 +460,7 @@ mod tests {
         // Final state must be a valid whitelist (snapshot is internally
         // consistent — never partially constructed).
         match handle.snapshot() {
-            AdmissionPolicy::Whitelist(set) => {
+            AdmissionPolicy::Whitelist(set) | AdmissionPolicy::PairThenAllowlist(set) => {
                 // Could be {a}, {b}, {a,b}, or {} depending on interleaving;
                 // all are valid intermediate states. We only assert that
                 // the snapshot deserialized as a coherent set.

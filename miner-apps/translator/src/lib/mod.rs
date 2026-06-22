@@ -106,6 +106,9 @@ impl TranslatorSv2 {
     /// protocol translation, job management, and status reporting.
     pub async fn start(self) {
         info!("Starting Translator Proxy...");
+        if let Some(upstream) = self.config.upstreams.first() {
+            info!("User identity (hpub): {}", upstream.user_identity);
+        }
 
         let cancellation_token = self.cancellation_token.clone();
         let mut fallback_coordinator = FallbackCoordinator::new();

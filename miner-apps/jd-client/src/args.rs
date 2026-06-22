@@ -1,9 +1,10 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use ext_config::{Config, File, FileFormat};
 use jd_client_sv2::{config::JobDeclaratorClientConfig, error::JDCErrorKind};
 
 use std::path::PathBuf;
 use tracing::error;
+
 #[derive(Debug, Parser)]
 #[command(author, version, about = "JD Client", long_about = None)]
 pub struct Args {
@@ -20,6 +21,15 @@ pub struct Args {
         help = "Path to the log file. If not set, logs will only be written to stdout."
     )]
     pub log_file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Print the iroh NodeId for this JDC instance and exit.
+    NodeId,
 }
 
 #[allow(clippy::result_large_err)]

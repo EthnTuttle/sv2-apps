@@ -25,12 +25,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use iroh::endpoint::VarInt;
 use iroh::Endpoint;
+use serde_json;
 use stratum_core::{
     binary_sv2::{Deserialize, GetSize, Serialize},
     codec_sv2::HandshakeRole,
     noise_sv2::Responder,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     key_utils::{Secp256k1PublicKey, Secp256k1SecretKey},
@@ -165,9 +166,14 @@ where
             // the QUIC handshake already authenticated the peer.
             let node_id = connection.remote_id();
 
-            // Step 4: admission check. Denials close with a clear reason;
-            // *no SV2 bytes flow before this.*
-            if !self.admission.admits(&node_id) {
+            // Step 4: admission check with inline pairing support.
+            //
+            // Three branches:
+            // a) Peer is already admitted -> skip pairing, proceed normally
+            // b) Peer is NOT admitted AND pairing is enabled -> inline pair
+            // c) Peer is NOT admitted AND pairing is NOT enabled -> reject
+            let admitted = self.admission.admits(&node_id);
+            if !admitted && !self.admission.is_pairing_enabled() {
                 debug!(
                     %node_id,
                     "iroh listener: admission denied; closing QUIC connection"
@@ -217,7 +223,7 @@ where
             }
 
             // Step 6: accept the bidi stream the initiator will open.
-            let (send, recv) = connection.accept_bi().await.map_err(|e| {
+            let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| {
                 #[cfg(feature = "iroh-transport-monitoring")]
                 record_connection_rejected(
                     self.role,
@@ -226,6 +232,116 @@ where
                 );
                 Error::IrohAccept(format!("accept_bi: {e}"))
             })?;
+
+            // Step 6b: inline pairing exchange (if peer not already admitted).
+            //
+            // The peer sends a single JSON line:
+            //   {"pair_token":"<hex>","client_node_id":"<base32>"}
+            // We validate the token and respond:
+            //   {"status":"ok"}\n  OR  {"status":"error","reason":"..."}\n
+            // On success the SAME bidi stream continues into the Noise handshake.
+            if !admitted {
+                const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
+                let pair_result = tokio::time::timeout(PAIR_TIMEOUT, async {
+                    // Read up to 1024 bytes until newline delimiter.
+                    let mut buf = Vec::with_capacity(256);
+                    let mut byte = [0u8; 1];
+                    loop {
+                        let n = recv.read(&mut byte).await.map_err(|e| {
+                            Error::IrohAccept(format!("pair read: {e}"))
+                        })?;
+                        match n {
+                            Some(0) | None => {
+                                return Err(Error::IrohAccept(
+                                    "pair read: stream closed before newline".into(),
+                                ));
+                            }
+                            Some(_) => {
+                                if byte[0] == b'\n' {
+                                    break;
+                                }
+                                buf.push(byte[0]);
+                                if buf.len() >= 1024 {
+                                    return Err(Error::IrohAccept(
+                                        "pair read: message too large (>1024 bytes)".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    // Parse the PairRequest JSON.
+                    #[derive(serde::Deserialize)]
+                    struct PairRequest {
+                        pair_token: String,
+                        #[allow(dead_code)]
+                        client_node_id: Option<String>,
+                    }
+
+                    let req: PairRequest = serde_json::from_slice(&buf).map_err(|e| {
+                        Error::IrohAccept(format!("pair JSON parse: {e}"))
+                    })?;
+
+                    // Validate the token against the admission handle.
+                    if self.admission.validate_pair_token(&req.pair_token, node_id) {
+                        info!(%node_id, "iroh listener: peer paired successfully");
+                        let resp = serde_json::to_vec(
+                            &serde_json::json!({"status": "ok"}),
+                        )
+                        .expect("serialize pair response");
+                        send.write_all(&resp).await.map_err(|e| {
+                            Error::IrohAccept(format!("pair write ok: {e}"))
+                        })?;
+                        send.write_all(b"\n").await.map_err(|e| {
+                            Error::IrohAccept(format!("pair write newline: {e}"))
+                        })?;
+                        Ok(())
+                    } else {
+                        debug!(%node_id, "iroh listener: invalid pair token");
+                        let resp = serde_json::to_vec(
+                            &serde_json::json!({"status": "error", "reason": "invalid or expired token"}),
+                        )
+                        .expect("serialize pair error response");
+                        send.write_all(&resp).await.map_err(|e| {
+                            Error::IrohAccept(format!("pair write error: {e}"))
+                        })?;
+                        send.write_all(b"\n").await.map_err(|e| {
+                            Error::IrohAccept(format!("pair write newline: {e}"))
+                        })?;
+                        Err(Error::IrohAdmissionDenied)
+                    }
+                })
+                .await;
+
+                match pair_result {
+                    Ok(Ok(())) => {
+                        // Pairing succeeded; continue to Noise on this stream.
+                    }
+                    Ok(Err(e)) => {
+                        connection.close(VarInt::from_u32(2), b"pairing failed");
+                        #[cfg(feature = "iroh-transport-monitoring")]
+                        {
+                            record_admission_denied(
+                                self.role,
+                                AdmissionDenyReason::NotInWhitelist,
+                            );
+                            record_connection_rejected(
+                                self.role,
+                                Direction::Inbound,
+                                RejectReason::Admission,
+                            );
+                        }
+                        return Err(e);
+                    }
+                    Err(_elapsed) => {
+                        connection.close(VarInt::from_u32(2), b"pairing timeout");
+                        #[cfg(feature = "iroh-transport-monitoring")]
+                        record_request_timeout(self.role);
+                        return Err(Error::IrohRequestTimeout);
+                    }
+                }
+            }
+
             let duplex = IrohDuplex { send, recv };
 
             // Step 7: SV2 Noise NX responder handshake.

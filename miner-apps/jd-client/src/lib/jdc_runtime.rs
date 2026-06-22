@@ -147,13 +147,33 @@ impl<State> JdcRuntime<State> {
                 .unwrap_or(15),
         );
 
-        let monitoring_server = stratum_apps::monitoring::MonitoringServer::new(
+        #[cfg_attr(not(feature = "iroh-transport"), allow(unused_mut))]
+        let mut monitoring_server = stratum_apps::monitoring::MonitoringServer::new(
             monitoring_addr,
             Some(Arc::new(channel_manager.clone())),
             Some(Arc::new(channel_manager.clone())),
             refresh_interval,
         )
         .map_err(|e| format!("failed to initialize monitoring server: {e}"))?;
+
+        // Expose the JDC's Iroh node_id via /api/v1/iroh when iroh transport is enabled.
+        #[cfg(feature = "iroh-transport")]
+        if let Some(iroh_config) = self.jd_client.config.iroh_downstream()
+            && iroh_config.enabled
+        {
+            let key_path = iroh_config
+                .secret_key_path
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("./jdc-iroh-secret.ed25519"));
+            match crate::iroh_admin::read_node_id_from_key(&key_path) {
+                Ok(node_id) => {
+                    monitoring_server = monitoring_server.with_iroh_node_id(node_id);
+                }
+                Err(e) => {
+                    warn!(error = %e, "Could not read Iroh node_id for monitoring");
+                }
+            }
+        }
 
         let cancellation_token_clone = self.jd_client.cancellation_token.clone();
         let fallback_coordinator_token = self.fallback_coordinator.token();

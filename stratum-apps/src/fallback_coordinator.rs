@@ -107,7 +107,11 @@ impl FallbackHandler {
 impl Drop for FallbackHandler {
     fn drop(&mut self) {
         if !self.done.load(Ordering::Acquire) {
-            panic!("FallbackHandler dropped without calling done()");
+            tracing::warn!("FallbackHandler dropped without calling done() — performing cleanup");
+            let prev = self.coordinator.pending_tasks.fetch_sub(1, Ordering::Release);
+            if self.coordinator.signal.is_cancelled() && prev == 1 {
+                self.coordinator.notify.notify_one();
+            }
         }
     }
 }

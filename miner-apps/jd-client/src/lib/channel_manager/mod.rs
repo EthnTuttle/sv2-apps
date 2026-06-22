@@ -857,6 +857,7 @@ impl ChannelManager {
         authority_secret_key: Secp256k1SecretKey,
         cert_validity_sec: u64,
         iroh_config: &crate::config::IrohDownstreamConfig,
+        admission_handle: stratum_apps::network_helpers::iroh::admission::AdmissionHandle,
         task_manager: Arc<TaskManager>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
@@ -866,7 +867,6 @@ impl ChannelManager {
     ) -> JDCResult<(), error::ChannelManager> {
         use std::time::Duration;
         use stratum_apps::network_helpers::iroh::{
-            admission::AdmissionHandle,
             alpn::SV2_JDC_ALPN,
             endpoint::{build_endpoint, EndpointBuildConfig},
             listener::IrohSv2Listener,
@@ -918,7 +918,7 @@ impl ChannelManager {
 
         let listener = IrohSv2Listener::new(
             endpoint,
-            AdmissionHandle::open(),
+            admission_handle,
             authority_public_key,
             authority_secret_key,
             cert_validity_sec,

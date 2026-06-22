@@ -474,7 +474,7 @@ allowed_node_ids = ["{s_a}"]
                 assert_eq!(set.len(), 1);
                 assert!(set.contains(&id_a));
             }
-            AdmissionPolicy::Open => panic!("expected Whitelist, got Open"),
+            other => panic!("expected Whitelist, got {other:?}"),
         }
         // Override lifted from SocketAddr -> EndpointAddr.
         assert_eq!(resolved.connection_overrides.len(), 1);
@@ -514,7 +514,7 @@ allowed_node_ids = ["{s_a}", "{s_b}"]
                 assert!(set.contains(&id_a));
                 assert!(set.contains(&id_b));
             }
-            AdmissionPolicy::Open => panic!("expected Whitelist"),
+            other => panic!("expected Whitelist, got {other:?}"),
         }
     }
 
@@ -585,7 +585,7 @@ allowed_node_ids = []
         let resolved = cfg.resolve().expect("resolve");
         match resolved.admission.snapshot() {
             AdmissionPolicy::Whitelist(set) => assert!(set.is_empty()),
-            AdmissionPolicy::Open => panic!("expected empty Whitelist, got Open"),
+            other => panic!("expected empty Whitelist, got {other:?}"),
         }
     }
 

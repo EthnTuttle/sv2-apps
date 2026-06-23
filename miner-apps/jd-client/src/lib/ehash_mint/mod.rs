@@ -162,7 +162,7 @@ pub struct ShareReportData {
     pub pubkey: [u8; 33],
     /// Unique share identifier (32 bytes) - the SHA256d hash from share validation
     pub share_hash: [u8; 32],
-    /// Pre-computed difficulty ratio: channel_difficulty / network_difficulty
+    /// Actual difficulty ratio: network_target / share_hash (how lucky this hash was)
     pub difficulty_ratio: f64,
     /// Whether this share found a block
     pub block_found: bool,
@@ -197,7 +197,7 @@ pub enum MintMessage {
 pub struct PendingShareData {
     /// Unique share identifier (32 bytes) - the SHA256d hash from share validation
     pub share_hash: [u8; 32],
-    /// Pre-computed difficulty ratio: channel_difficulty / network_difficulty
+    /// Actual difficulty ratio: network_target / share_hash (how lucky this hash was)
     pub difficulty_ratio: f64,
     /// Whether this share found a block
     pub block_found: bool,
@@ -987,7 +987,7 @@ async fn run_mint_task(
 /// # Arguments
 /// * `pubkey` - Miner's ehash pubkey (from the channel's stored hpub)
 /// * `share_hash` - SHA256d hash of the share (from validation result)
-/// * `difficulty_ratio` - Pre-computed channel_difficulty / network_difficulty
+/// * `difficulty_ratio` - Actual hash difficulty ratio: network_target / share_hash
 /// * `block_found` - Whether this share found a valid block
 pub fn create_share_report(
     pubkey: &EhashPubkey,
@@ -1004,6 +1004,58 @@ pub fn create_share_report(
         difficulty_ratio,
         block_found,
     }
+}
+
+/// Compute the actual difficulty ratio of a share from its hash.
+///
+/// Returns `share_difficulty / network_difficulty` = `network_target / share_hash`,
+/// where both are interpreted as 256-bit unsigned integers (LE byte order).
+///
+/// This measures how lucky the actual hash was relative to the network target,
+/// NOT the assigned channel difficulty. A share hash with more leading zeros
+/// (in big-endian) represents higher difficulty and yields a higher ratio.
+///
+/// Returns None if the share hash is all zeros (impossible in practice).
+pub fn difficulty_ratio_from_hash(share_hash_le: &[u8; 32], network_target_le: &[u8]) -> Option<f64> {
+    // Convert both to big-endian for MSB comparison
+    let mut hash_be = *share_hash_le;
+    hash_be.reverse();
+    let mut target_be = [0u8; 32];
+    let len = network_target_le.len().min(32);
+    target_be[32 - len..].copy_from_slice(&network_target_le[..len]);
+    target_be.reverse();
+
+    // Find the most significant non-zero byte of the share hash
+    let hash_msb = hash_be.iter().position(|&b| b != 0)?;
+    let target_msb = target_be.iter().position(|&b| b != 0).unwrap_or(31);
+
+    // Extract up to 8 bytes from the MSB position as f64 (~53 bits of precision).
+    let extract_f64 = |bytes: &[u8; 32], msb_pos: usize| -> f64 {
+        let mut val: u64 = 0;
+        for i in 0..8 {
+            let pos = msb_pos + i;
+            if pos < 32 {
+                val = (val << 8) | (bytes[pos] as u64);
+            } else {
+                val <<= 8;
+            }
+        }
+        val as f64
+    };
+
+    let hash_val = extract_f64(&hash_be, hash_msb);
+    let target_val = extract_f64(&target_be, target_msb);
+
+    if hash_val == 0.0 {
+        return None;
+    }
+
+    // ratio = target / hash, adjusted for byte-position difference.
+    // A lower MSB position means the value is larger.
+    let byte_shift = (hash_msb as i32) - (target_msb as i32);
+    let ratio = (target_val / hash_val) * 256.0_f64.powi(byte_shift);
+
+    Some(ratio)
 }
 
 #[cfg(test)]
@@ -1065,5 +1117,191 @@ mod tests {
 
         assert!(report.block_found);
         assert!((report.difficulty_ratio - 1.5).abs() < 1e-10);
+    }
+
+    // --- difficulty_ratio_from_hash tests ---
+
+    #[test]
+    fn test_difficulty_ratio_hash_equals_target() {
+        // When share hash == network target, ratio should be ~1.0
+        let mut target_le = [0u8; 32];
+        target_le[22] = 0x03;
+        target_le[21] = 0x45;
+
+        let hash_le = target_le;
+        let ratio = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        assert!(
+            (ratio - 1.0).abs() < 0.01,
+            "Expected ~1.0 when hash == target, got {}",
+            ratio
+        );
+    }
+
+    #[test]
+    fn test_difficulty_ratio_2x_lucky() {
+        // Share hash at half the target value = 2x difficulty ratio
+        let mut target_le = [0u8; 32];
+        target_le[20] = 0x80;
+
+        let mut hash_le = [0u8; 32];
+        hash_le[20] = 0x40; // half the value
+
+        let ratio = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        assert!(
+            (ratio - 2.0).abs() < 0.01,
+            "Expected ~2.0 for 2x lucky share, got {}",
+            ratio
+        );
+    }
+
+    #[test]
+    fn test_difficulty_ratio_10x_lucky() {
+        // Share hash at 1/10th the target value = 10x difficulty ratio
+        let mut target_le = [0u8; 32];
+        target_le[20] = 0x64; // 100 decimal
+
+        let mut hash_le = [0u8; 32];
+        hash_le[20] = 0x0A; // 10 decimal = 1/10th
+
+        let ratio = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        assert!(
+            (ratio - 10.0).abs() < 0.1,
+            "Expected ~10.0 for 10x lucky share, got {}",
+            ratio
+        );
+    }
+
+    #[test]
+    fn test_difficulty_ratio_cross_byte_boundary() {
+        // Target at one byte position, hash crosses into a higher byte
+        // Target: 0x0100 at bytes 20-21 (LE) = BE bytes 11-10
+        let mut target_le = [0u8; 32];
+        target_le[21] = 0x01;
+        target_le[20] = 0x00;
+
+        // Hash: 0x0010 at bytes 20-21 (LE) = 16x smaller
+        let mut hash_le = [0u8; 32];
+        hash_le[21] = 0x00;
+        hash_le[20] = 0x10;
+
+        let ratio = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        assert!(
+            (ratio - 16.0).abs() < 0.5,
+            "Expected ~16.0 for cross-byte 16x lucky share, got {}",
+            ratio
+        );
+    }
+
+    #[test]
+    fn test_difficulty_ratio_all_zero_hash_returns_none() {
+        let target_le = [0x01u8; 32];
+        let hash_le = [0u8; 32];
+        assert!(difficulty_ratio_from_hash(&hash_le, &target_le).is_none());
+    }
+
+    #[test]
+    fn test_difficulty_ratio_normal_bitaxe_share() {
+        // Simulates a typical Bitaxe share that barely meets its assigned difficulty.
+        // Network target at ~125T difficulty: significant bytes near end of LE array
+        let mut target_le = [0u8; 32];
+        // BE: 9 leading zero bytes, then 0x03 0x45...
+        // LE byte 22 = 0x03, byte 21 = 0x45
+        target_le[22] = 0x03;
+        target_le[21] = 0x45;
+
+        // Bitaxe share at channel difficulty ~1400:
+        // Channel target ≈ 2^256 / 1400 ≈ very large value
+        // The hash just barely meets it, so it's much larger than network target.
+        // Hash will have significant bytes much further "right" in BE (further left in LE)
+        // For ~1400 diff: hash BE has ~5 leading zeros, significant at byte ~5
+        // That's LE byte 26
+        let mut hash_le = [0u8; 32];
+        hash_le[26] = 0x48;
+        hash_le[25] = 0xA0;
+
+        let ratio = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        // hash is at BE byte 5, target at BE byte 9
+        // byte_shift = 5 - 9 = -4
+        // ratio = (target_val / hash_val) * 256^(-4)
+        // Should be very small (share is much easier than network)
+        assert!(
+            ratio < 1e-5,
+            "Normal Bitaxe share should have tiny ratio vs network, got {:.2e}",
+            ratio
+        );
+        assert!(ratio > 0.0, "Ratio should be positive");
+    }
+
+    #[test]
+    fn test_difficulty_ratio_mainnet_block_found() {
+        // If a share actually finds a block, its hash must be below network target.
+        // hash < target means ratio > 1.0
+        let mut target_le = [0u8; 32];
+        target_le[22] = 0x03;
+        target_le[21] = 0x45;
+
+        // Hash is below target (more leading zeros in BE)
+        // Same byte positions but smaller value
+        let mut hash_le = [0u8; 32];
+        hash_le[22] = 0x02; // less than target's 0x03
+        hash_le[21] = 0x00;
+
+        let ratio = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        assert!(
+            ratio > 1.0,
+            "Block-finding share must have ratio > 1.0, got {}",
+            ratio
+        );
+        // 0x0345 / 0x0200 ≈ 1.63
+        assert!(
+            (ratio - 1.63).abs() < 0.1,
+            "Expected ~1.63, got {}",
+            ratio
+        );
+    }
+
+    #[test]
+    fn test_difficulty_ratio_precision_large_shift() {
+        // Test with large byte-position differences (realistic for low-hashrate miners)
+        // Network target at BE byte 9 (LE byte 22)
+        let mut target_le = [0u8; 32];
+        target_le[22] = 0x03;
+        target_le[21] = 0x45;
+
+        // Hash at BE byte 3 (LE byte 28) — representing extremely easy share
+        let mut hash_le = [0u8; 32];
+        hash_le[28] = 0x7F;
+
+        let ratio = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        // byte_shift = 3 - 9 = -6, so ratio = (target_val/hash_val) * 256^(-6)
+        // ≈ (0x0345.../0x7F00...) * 1/256^6 ≈ (0.026) * (3.55e-15) — extremely tiny
+        assert!(
+            ratio < 1e-10,
+            "Expected very small ratio for 6-byte shift, got {:.2e}",
+            ratio
+        );
+        assert!(ratio > 0.0);
+    }
+
+    #[test]
+    fn test_difficulty_ratio_symmetry() {
+        // ratio(hash, target) * ratio(target, hash) ≈ 1.0
+        let mut target_le = [0u8; 32];
+        target_le[20] = 0xAB;
+        target_le[19] = 0xCD;
+
+        let mut hash_le = [0u8; 32];
+        hash_le[20] = 0x12;
+        hash_le[19] = 0x34;
+
+        let r1 = difficulty_ratio_from_hash(&hash_le, &target_le).unwrap();
+        let r2 = difficulty_ratio_from_hash(&target_le, &hash_le).unwrap();
+
+        let product = r1 * r2;
+        assert!(
+            (product - 1.0).abs() < 0.01,
+            "ratio(h,t) * ratio(t,h) should ≈ 1.0, got {}",
+            product
+        );
     }
 }

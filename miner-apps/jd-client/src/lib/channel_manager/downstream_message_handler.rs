@@ -36,7 +36,7 @@ use crate::{
     channel_manager::{
         ChannelManager, ChannelManagerIo, SharesOrderedByDiff, SOLO_FULL_EXTRANONCE_SIZE,
     },
-    ehash_mint::{PendingChannelShares, PendingShareData, ShareReportData},
+    ehash_mint::{difficulty_ratio_from_hash, PendingChannelShares, PendingShareData, ShareReportData},
     error::{self, JDCError, JDCErrorKind},
     jd_mode::{get_jd_mode, JdMode},
     utils::{add_share_to_cache, create_close_channel_msg},
@@ -1103,20 +1103,12 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
 
                 // Send share report to ehash-mint if configured
                 if let Some(share_hash) = ehash_share_hash {
-                    // Calculate difficulty ratio: network_difficulty / channel_difficulty
-                    // Lower target = higher difficulty, so ratio = network_target / channel_target
-                    let channel_target_bytes = standard_channel.get_target().to_le_bytes();
+                    // Compute actual difficulty ratio from the share hash itself.
+                    // This measures how lucky this specific hash was relative to the
+                    // network target, enabling lucky shares to land in higher tranches.
                     let network_target_bytes = prev_hash.target.inner_as_ref();
-                    // Convert targets to f64 for ratio calculation using first 8 bytes
-                    let difficulty_ratio = {
-                        let channel_val = u64::from_le_bytes(channel_target_bytes[0..8].try_into().unwrap_or([0u8; 8]));
-                        let network_val = u64::from_le_bytes(network_target_bytes[0..8].try_into().unwrap_or([1u8; 8]));
-                        if channel_val == 0 {
-                            0.001 // Fallback for regtest/edge cases
-                        } else {
-                            (network_val as f64) / (channel_val as f64)
-                        }
-                    };
+                    let difficulty_ratio = difficulty_ratio_from_hash(&share_hash, network_target_bytes)
+                        .unwrap_or(0.0);
 
                     // Look up pubkey for this channel
                     if let Some(pubkey) = channel_manager_data.ehash_pubkey_store.get(downstream_id, channel_id) {
@@ -1134,7 +1126,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             channel_id,
                             difficulty_ratio,
                             block_found = ehash_block_found,
-                            "Sending share report to ehash-mint"
+                            "Sending share report to ehash-mint (actual hash difficulty)"
                         );
                         channel_manager_data.ehash_report_sender.try_send_share(report);
                     } else {
@@ -1461,20 +1453,10 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
 
                 // Send share report to ehash-mint if configured
                 if let Some(share_hash) = ehash_share_hash {
-                    // Calculate difficulty ratio: network_difficulty / channel_difficulty
-                    // Lower target = higher difficulty, so ratio = network_target / channel_target
-                    let channel_target_bytes = extended_channel.get_target().to_le_bytes();
+                    // Compute actual difficulty ratio from the share hash itself.
                     let network_target_bytes = prev_hash.target.inner_as_ref();
-                    // Convert targets to f64 for ratio calculation using first 8 bytes
-                    let difficulty_ratio = {
-                        let channel_val = u64::from_le_bytes(channel_target_bytes[0..8].try_into().unwrap_or([0u8; 8]));
-                        let network_val = u64::from_le_bytes(network_target_bytes[0..8].try_into().unwrap_or([1u8; 8]));
-                        if channel_val == 0 {
-                            0.001 // Fallback for regtest/edge cases
-                        } else {
-                            (network_val as f64) / (channel_val as f64)
-                        }
-                    };
+                    let difficulty_ratio = difficulty_ratio_from_hash(&share_hash, network_target_bytes)
+                        .unwrap_or(0.0);
 
                     // Look up pubkey for this channel
                     if let Some(pubkey) = channel_manager_data.ehash_pubkey_store.get(downstream_id, channel_id) {
@@ -1492,7 +1474,7 @@ impl HandleMiningMessagesFromClientAsync for ChannelManager {
                             channel_id,
                             difficulty_ratio,
                             block_found = ehash_block_found,
-                            "Sending share report to ehash-mint"
+                            "Sending share report to ehash-mint (actual hash difficulty)"
                         );
                         channel_manager_data.ehash_report_sender.try_send_share(report);
                     } else {
@@ -1939,3 +1921,4 @@ fn coinbase_extranonce_capacity(coinbase_tx_prefix: &[u8]) -> usize {
     let scriptsig_bytes_in_prefix = coinbase_tx_prefix.len().saturating_sub(scriptsig_start);
     scriptsig_len.saturating_sub(scriptsig_bytes_in_prefix)
 }
+

@@ -2585,6 +2585,7 @@ dependencies = [
  "serde_json",
  "stratum-apps",
  "tokio",
+ "toml 0.8.23",
  "tracing",
 ]
 

@@ -892,6 +892,10 @@ impl JobDeclaratorClient {
                         UPSTREAM_RETRY_INTERVAL_SECS
                     );
 
+                    // Trigger the old fallback coordinator so tasks registered with it
+                    // (e.g. the monitoring server) shut down and release their resources.
+                    fallback_coordinator.trigger_fallback_and_wait().await;
+
                     // Create a fresh FallbackCoordinator for the reconnection attempt
                     fallback_coordinator = FallbackCoordinator::new();
                     fallback_token = fallback_coordinator.token();
@@ -991,6 +995,11 @@ impl JobDeclaratorClient {
 
                             _ = channel_manager.allocate_tokens(2).await;
 
+                            // Clone channel_manager before moving it into the spawn
+                            // so monitoring reinit can reference it afterwards.
+                            #[cfg(feature = "monitoring")]
+                            let channel_manager_for_monitoring = channel_manager.clone();
+
                             // Spawn downstream server for this new channel_manager
                             task_manager.spawn({
                                 let config = self.config.clone();
@@ -1048,6 +1057,61 @@ impl JobDeclaratorClient {
                                     }
                                 }
                             });
+                            // Reinitialize monitoring server if configured
+                            #[cfg(feature = "monitoring")]
+                            if let Some(monitoring_addr) = self.config.monitoring_address() {
+                                info!(
+                                    "Reinitializing monitoring server on http://{}",
+                                    monitoring_addr
+                                );
+
+                                let monitoring_server = match stratum_apps::monitoring::MonitoringServer::new(
+                                    monitoring_addr,
+                                    Some(Arc::new(channel_manager_for_monitoring.clone())),
+                                    Some(Arc::new(channel_manager_for_monitoring.clone())),
+                                    std::time::Duration::from_secs(
+                                        self.config.monitoring_cache_refresh_secs().map_or(15, |secs| secs),
+                                    ),
+                                )
+                                {
+                                    Ok(monitoring_server) => Some(monitoring_server),
+                                    Err(e) => {
+                                        error!(error = ?e, "Failed to initialize monitoring server");
+                                        None
+                                    }
+                                };
+
+                                if let Some(monitoring_server) = monitoring_server {
+                                    let cancellation_token_clone = self.cancellation_token.clone();
+                                    let fallback_coordinator_token = fallback_coordinator.token();
+                                    let shutdown_signal = async move {
+                                        tokio::select! {
+                                            _ = cancellation_token_clone.cancelled() => {
+                                                info!("Monitoring server: received shutdown signal.");
+                                            }
+                                            _ = fallback_coordinator_token.cancelled() => {
+                                                info!("Monitoring server: fallback triggered.");
+                                            }
+                                        }
+                                    };
+
+                                    let fallback_coordinator_clone = fallback_coordinator.clone();
+                                    task_manager.spawn({
+                                        let cancellation_token = self.cancellation_token.clone();
+                                        async move {
+                                            let fallback_handler = fallback_coordinator_clone.register();
+
+                                            if let Err(e) = monitoring_server.run(shutdown_signal).await {
+                                                error!("Monitoring server error: {:?}", e);
+                                                cancellation_token.cancel();
+                                            }
+
+                                            fallback_handler.done();
+                                            info!("Monitoring server task exited and signaled fallback coordinator");
+                                        }
+                                    });
+                                }
+                            }
                         }
                         Err(e) => {
                             info!(

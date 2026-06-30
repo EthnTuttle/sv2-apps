@@ -1155,6 +1155,10 @@ impl JdcRuntime<Running> {
                         info!(
                             "Periodic upstream retry: pool reachable after solo fallback, reconnecting..."
                         );
+                        // Retrying goes through `cleanup_for_fallback`, which triggers the
+                        // current FallbackCoordinator so every task registered with it (e.g. the
+                        // monitoring server) shuts down and releases its listening port before
+                        // `bootstrap_mining` starts them again on the fresh coordinator.
                         return RuntimeEvent::RetryUpstream;
                     }
                     info!(

@@ -5211,6 +5211,7 @@ dependencies = [
  "ehash-sv2",
  "hex",
  "hotpath",
+ "iroh",
  "serde",
  "serde_json",
  "sha2 0.10.9",

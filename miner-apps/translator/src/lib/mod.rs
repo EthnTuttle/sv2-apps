@@ -37,6 +37,9 @@ pub mod sv2;
 mod translator_runtime;
 pub mod utils;
 
+#[cfg(feature = "iroh-transport")]
+pub mod rpc;
+
 /// The main struct that manages the SV1/SV2 translator.
 #[derive(Clone)]
 pub struct TranslatorSv2 {

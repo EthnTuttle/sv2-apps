@@ -52,11 +52,22 @@ pub(super) struct TranslatorRuntime<State> {
     /// Shared outbound dialer (TCP, plus iroh when configured); built once and reused for
     /// every upstream dial, including fallback reconnects.
     connector: Arc<dyn Sv2Connector<Message> + Send + Sync>,
+    /// Status counters served by the ehash RPC handler on the shared iroh endpoint.
+    #[cfg(feature = "iroh-transport")]
+    rpc_status: RpcStatus,
     listen_addr: SocketAddr,
     state: State,
 }
 
 pub(super) struct Init;
+
+/// Live status counters shared with the ehash RPC handler.
+#[cfg(feature = "iroh-transport")]
+#[derive(Clone)]
+struct RpcStatus {
+    connected_miners: Arc<std::sync::atomic::AtomicU32>,
+    upstream_connected: Arc<std::sync::atomic::AtomicBool>,
+}
 
 struct IoReady {
     io: Io,
@@ -112,6 +123,8 @@ impl<State> TranslatorRuntime<State> {
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
             connector: self.connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status: self.rpc_status,
             listen_addr: self.listen_addr,
             state: Failed,
         }
@@ -207,17 +220,51 @@ impl TranslatorRuntime<Init> {
         // Build the shared outbound dialer once. With `iroh-transport` off this is a thin
         // TCP-only wrapper; with the feature on and an `[iroh]` section configured, it also
         // owns an iroh `Endpoint` that all upstream dials reuse.
-        let connector = build_connector(&translator.config).await.inspect_err(|e| {
+        let connector_output = build_connector(&translator.config).await.inspect_err(|e| {
             error!("Failed to build outbound connector: {e:?}");
         })?;
+        let connector = connector_output.connector;
+        let task_manager = Arc::new(TaskManager::new());
+
+        // Spawn the ehash RPC handler on the shared iroh endpoint so the
+        // mobile companion app can query translator status/config.
+        #[cfg(feature = "iroh-transport")]
+        let rpc_status = {
+            let rpc_status = RpcStatus {
+                connected_miners: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                upstream_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            if let Some(rpc_ep) = connector_output.rpc_endpoint {
+                let rpc_config = crate::rpc::RpcConfig {
+                    sv1_listen_host: translator.config.downstream_address.clone(),
+                    sv1_listen_port: translator.config.downstream_port,
+                    connected_miners: rpc_status.connected_miners.clone(),
+                    upstream_connected: rpc_status.upstream_connected.clone(),
+                };
+                let rpc_cancel = translator.cancellation_token.clone();
+                task_manager.spawn(async move {
+                    crate::rpc::run_rpc_handler(
+                        rpc_ep,
+                        rpc_config,
+                        std::time::Instant::now(),
+                        rpc_cancel,
+                    )
+                    .await;
+                });
+                info!("[ehash-rpc] RPC handler task spawned");
+            }
+            rpc_status
+        };
 
         Ok(TranslatorRuntime {
             tproxy_mode,
             fallback_coordinator: FallbackCoordinator::new(),
-            task_manager: Arc::new(TaskManager::new()),
+            task_manager,
             translator,
             upstream_addresses,
             connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status,
             listen_addr,
             state: Init,
         })
@@ -253,6 +300,8 @@ impl TranslatorRuntime<Init> {
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
             connector: self.connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status: self.rpc_status,
             listen_addr: self.listen_addr,
             state: IoReady {
                 io: Io {
@@ -296,6 +345,8 @@ impl TranslatorRuntime<IoReady> {
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
             connector: self.connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status: self.rpc_status,
             listen_addr: self.listen_addr,
             state: ChannelManagerReady {
                 io: self.state.io,
@@ -322,6 +373,8 @@ impl TranslatorRuntime<ChannelManagerReady> {
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
             connector: self.connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status: self.rpc_status,
             listen_addr: self.listen_addr,
             state: Sv1ServerReady {
                 io: self.state.io,
@@ -347,6 +400,8 @@ impl TranslatorRuntime<Sv1ServerReady> {
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
             connector: self.connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status: self.rpc_status,
             listen_addr: self.listen_addr,
             state: UpstreamReady {
                 sv1_server: self.state.sv1_server,
@@ -482,6 +537,33 @@ impl TranslatorRuntime<UpstreamReady> {
             return Err(BootstrapError::from((e.kind, self)));
         }
 
+        #[cfg(feature = "iroh-transport")]
+        {
+            self.rpc_status
+                .upstream_connected
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+
+            // Periodically update the miner count for the RPC handler. The SV1 server is
+            // rebuilt on fallback, so the updater is scoped to this session.
+            let downstreams = self.state.sv1_server.downstreams.clone();
+            let miner_count = self.rpc_status.connected_miners.clone();
+            let count_token = self.translator.cancellation_token.clone();
+            let fallback_token = self.fallback_coordinator.token();
+            self.task_manager.spawn(async move {
+                loop {
+                    miner_count.store(
+                        downstreams.len() as u32,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = count_token.cancelled() => break,
+                        _ = fallback_token.cancelled() => break,
+                    }
+                }
+            });
+        }
+
         info!("Launching ChannelManager tasks...");
         ChannelManager::run_channel_manager_tasks(
             self.state.channel_manager.clone(),
@@ -507,6 +589,8 @@ impl TranslatorRuntime<UpstreamReady> {
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
             connector: self.connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status: self.rpc_status,
             listen_addr: self.listen_addr,
             state: Running,
         })
@@ -614,6 +698,8 @@ impl TranslatorRuntime<Running> {
             translator: self.translator,
             upstream_addresses: self.upstream_addresses,
             connector: self.connector,
+            #[cfg(feature = "iroh-transport")]
+            rpc_status: self.rpc_status,
             listen_addr: self.listen_addr,
             state: Init,
         }
@@ -623,6 +709,14 @@ impl TranslatorRuntime<Running> {
     }
 }
 
+/// Output of [`build_connector`]: the outbound dialer plus, when iroh is
+/// active, a clone of the endpoint suitable for the inbound RPC accept loop.
+struct ConnectorOutput {
+    connector: Arc<dyn Sv2Connector<Message> + Send + Sync>,
+    #[cfg(feature = "iroh-transport")]
+    rpc_endpoint: Option<stratum_apps::network_helpers::iroh::Endpoint>,
+}
+
 /// Build the translator's outbound dialer.
 ///
 /// With `iroh-transport` off this is always a TCP-only
@@ -630,9 +724,12 @@ impl TranslatorRuntime<Running> {
 /// translator's `[iroh]` config block is present we additionally build an
 /// iroh [`Endpoint`](iroh::Endpoint) and wrap it in an [`IrohSv2Connector`]
 /// (registered with [`SV2_POOL_ALPN`] because the translator dials pools).
+///
+/// The shared endpoint is also cloned and returned so the RPC handler can
+/// accept inbound connections on the same identity/port.
 async fn build_connector(
     config: &crate::config::TranslatorConfig,
-) -> Result<Arc<dyn Sv2Connector<Message> + Send + Sync>, TproxyErrorKind> {
+) -> Result<ConnectorOutput, TproxyErrorKind> {
     #[cfg(feature = "iroh-transport")]
     {
         if let Some(iroh_cfg) = config.iroh() {
@@ -642,9 +739,12 @@ async fn build_connector(
                 TproxyErrorKind::CouldNotInitiateSystem
             })?;
 
-            // Translator dials a pool -- register SV2_POOL_ALPN so the
-            // QUIC handshake matches what the pool's listener accepts.
-            resolved.endpoint_config.alpns = vec![SV2_POOL_ALPN.to_vec()];
+            // Register both the pool ALPN (for outbound dials) and the ehash
+            // RPC ALPN (for inbound companion-app queries) on the endpoint.
+            resolved.endpoint_config.alpns = vec![
+                SV2_POOL_ALPN.to_vec(),
+                crate::rpc::ALPN_EHASH_RPC_V1.to_vec(),
+            ];
 
             let endpoint = build_endpoint(&resolved.endpoint_config)
                 .await
@@ -652,6 +752,10 @@ async fn build_connector(
                     error!(error = ?e, "Failed to build iroh endpoint: {e}");
                     TproxyErrorKind::CouldNotInitiateSystem
                 })?;
+
+            // Clone the endpoint for the RPC handler before moving it into
+            // the connector. iroh::Endpoint is Arc-backed so this is cheap.
+            let rpc_endpoint = endpoint.clone();
 
             info!(
                 listen_address = %resolved.endpoint_config.listen_address,
@@ -665,12 +769,19 @@ async fn build_connector(
                 resolved.per_request_timeout,
             );
 
-            return Ok(Arc::new(CompositeSv2Connector::new(iroh_connector)));
+            return Ok(ConnectorOutput {
+                connector: Arc::new(CompositeSv2Connector::new(iroh_connector)),
+                rpc_endpoint: Some(rpc_endpoint),
+            });
         }
     }
 
     // No iroh config (or feature disabled) -- TCP-only composite. We still
     // route through `CompositeSv2Connector` so the dial site is uniform.
     let _ = config;
-    Ok(Arc::new(CompositeSv2Connector::tcp_only()))
+    Ok(ConnectorOutput {
+        connector: Arc::new(CompositeSv2Connector::tcp_only()),
+        #[cfg(feature = "iroh-transport")]
+        rpc_endpoint: None,
+    })
 }

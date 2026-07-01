@@ -39,6 +39,7 @@ hotpath = "0.14.0"
 dashmap = "6.1.0"
 ehash-core = { path = "../../../../crates/ehash-core" }
 ehash-sv2 = { path = "../../../../crates/ehash-sv2" }
+iroh = { version = "1.0.0", default-features = false, optional = true }
 toml_edit = { version = "0.22", optional = true }
 
 [features]
@@ -46,7 +47,7 @@ default = ["monitoring"]
 monitoring = ["stratum-apps/monitoring"]
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
-iroh-transport = ["stratum-apps/iroh-transport", "dep:async-trait", "dep:toml_edit"]
+iroh-transport = ["stratum-apps/iroh-transport", "dep:async-trait", "dep:toml_edit", "dep:iroh"]
 developer_mode = []
 
 

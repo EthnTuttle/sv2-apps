@@ -58,6 +58,9 @@ mod sv1_monitoring;
 pub mod sv2;
 pub mod utils;
 
+#[cfg(feature = "iroh-transport")]
+pub mod rpc;
+
 /// The main struct that manages the SV1/SV2 translator.
 #[derive(Clone)]
 pub struct TranslatorSv2 {
@@ -150,16 +153,32 @@ impl TranslatorSv2 {
         // is a thin TCP-only wrapper; with the feature on and an `[iroh]`
         // section configured, it also owns an iroh `Endpoint` that all
         // upstream dials reuse.
-        let connector: Arc<dyn Sv2Connector<Message> + Send + Sync> =
-            match build_connector(&self.config).await {
-                Ok(c) => c,
-                Err(e) => {
-                    error!("Failed to build outbound connector: {e:?}");
-                    self.shutdown_notify.notify_waiters();
-                    self.is_alive.store(false, Ordering::Relaxed);
-                    return;
-                }
+        let connector_output = match build_connector(&self.config).await {
+            Ok(out) => out,
+            Err(e) => {
+                error!("Failed to build outbound connector: {e:?}");
+                self.shutdown_notify.notify_waiters();
+                self.is_alive.store(false, Ordering::Relaxed);
+                return;
+            }
+        };
+        let connector: Arc<dyn Sv2Connector<Message> + Send + Sync> = connector_output.connector;
+
+        // Spawn the ehash RPC handler on the shared iroh endpoint so the
+        // mobile companion app can query translator status/config.
+        #[cfg(feature = "iroh-transport")]
+        if let Some(rpc_ep) = connector_output.rpc_endpoint {
+            let rpc_config = rpc::RpcConfig {
+                sv1_listen_host: self.config.downstream_address.clone(),
+                sv1_listen_port: self.config.downstream_port,
             };
+            let rpc_cancel = cancellation_token.clone();
+            task_manager.spawn(async move {
+                rpc::run_rpc_handler(rpc_ep, rpc_config, std::time::Instant::now(), rpc_cancel)
+                    .await;
+            });
+            info!("[ehash-rpc] RPC handler task spawned");
+        }
 
         let downstream_addr: SocketAddr = SocketAddr::new(
             self.config.downstream_address.parse().unwrap(),
@@ -586,6 +605,14 @@ async fn try_initialize_upstream(
     Ok(())
 }
 
+/// Output of [`build_connector`]: the outbound dialer plus, when iroh is
+/// active, a clone of the endpoint suitable for the inbound RPC accept loop.
+struct ConnectorOutput {
+    connector: Arc<dyn Sv2Connector<Message> + Send + Sync>,
+    #[cfg(feature = "iroh-transport")]
+    rpc_endpoint: Option<stratum_apps::network_helpers::iroh::Endpoint>,
+}
+
 /// Build the translator's outbound dialer.
 ///
 /// With `iroh-transport` off this is always a TCP-only
@@ -593,9 +620,12 @@ async fn try_initialize_upstream(
 /// translator's `[iroh]` config block is present we additionally build an
 /// iroh [`Endpoint`](iroh::Endpoint) and wrap it in an [`IrohSv2Connector`]
 /// (registered with [`SV2_POOL_ALPN`] because the translator dials pools).
+///
+/// The shared endpoint is also cloned and returned so the RPC handler can
+/// accept inbound connections on the same identity/port.
 async fn build_connector(
     config: &config::TranslatorConfig,
-) -> Result<Arc<dyn Sv2Connector<Message> + Send + Sync>, TproxyErrorKind> {
+) -> Result<ConnectorOutput, TproxyErrorKind> {
     #[cfg(feature = "iroh-transport")]
     {
         if let Some(iroh_cfg) = config.iroh() {
@@ -605,14 +635,21 @@ async fn build_connector(
                 TproxyErrorKind::CouldNotInitiateSystem
             })?;
 
-            // Translator dials a pool -- register SV2_POOL_ALPN so the
-            // QUIC handshake matches what the pool's listener accepts.
-            resolved.endpoint_config.alpns = vec![SV2_POOL_ALPN.to_vec()];
+            // Register both the pool ALPN (for outbound dials) and the ehash
+            // RPC ALPN (for inbound companion-app queries) on the endpoint.
+            resolved.endpoint_config.alpns = vec![
+                SV2_POOL_ALPN.to_vec(),
+                rpc::ALPN_EHASH_RPC_V1.to_vec(),
+            ];
 
             let endpoint = build_endpoint(&resolved.endpoint_config).await.map_err(|e| {
                 error!(error = ?e, "Failed to build iroh endpoint: {e}");
                 TproxyErrorKind::CouldNotInitiateSystem
             })?;
+
+            // Clone the endpoint for the RPC handler before moving it into
+            // the connector. iroh::Endpoint is Arc-backed so this is cheap.
+            let rpc_endpoint = endpoint.clone();
 
             info!(
                 listen_address = %resolved.endpoint_config.listen_address,
@@ -626,14 +663,21 @@ async fn build_connector(
                 resolved.per_request_timeout,
             );
 
-            return Ok(Arc::new(CompositeSv2Connector::new(iroh_connector)));
+            return Ok(ConnectorOutput {
+                connector: Arc::new(CompositeSv2Connector::new(iroh_connector)),
+                rpc_endpoint: Some(rpc_endpoint),
+            });
         }
     }
 
     // No iroh config (or feature disabled) -- TCP-only composite. We still
     // route through `CompositeSv2Connector` so the dial site is uniform.
     let _ = config;
-    Ok(Arc::new(CompositeSv2Connector::tcp_only()))
+    Ok(ConnectorOutput {
+        connector: Arc::new(CompositeSv2Connector::tcp_only()),
+        #[cfg(feature = "iroh-transport")]
+        rpc_endpoint: None,
+    })
 }
 
 impl Drop for TranslatorSv2 {

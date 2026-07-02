@@ -4,6 +4,9 @@
 //! - `get_status` — returns TranslatorStatus JSON
 //! - `get_config` — returns the SV1 listen address as JSON
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
 use stratum_apps::network_helpers::iroh::Endpoint;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -15,6 +18,8 @@ pub const ALPN_EHASH_RPC_V1: &[u8] = b"/ehash/rpc/1";
 pub struct RpcConfig {
     pub sv1_listen_host: String,
     pub sv1_listen_port: u16,
+    pub connected_miners: Arc<AtomicU32>,
+    pub upstream_connected: Arc<AtomicBool>,
 }
 
 /// Run the RPC accept loop. Spawns a task per incoming connection.
@@ -87,8 +92,8 @@ async fn handle_connection(
     let response = match request.as_slice() {
         b"get_status" => {
             let status = serde_json::json!({
-                "connected_miners": 0_u32, // TODO: wire to real miner count
-                "upstream_connected": true, // TODO: wire to real upstream state
+                "connected_miners": config.connected_miners.load(Ordering::Relaxed),
+                "upstream_connected": config.upstream_connected.load(Ordering::Relaxed),
                 "uptime_secs": start_time.elapsed().as_secs(),
             });
             serde_json::to_vec(&status)?

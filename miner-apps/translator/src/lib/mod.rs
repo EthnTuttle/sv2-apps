@@ -167,18 +167,25 @@ impl TranslatorSv2 {
         // Spawn the ehash RPC handler on the shared iroh endpoint so the
         // mobile companion app can query translator status/config.
         #[cfg(feature = "iroh-transport")]
-        if let Some(rpc_ep) = connector_output.rpc_endpoint {
-            let rpc_config = rpc::RpcConfig {
-                sv1_listen_host: self.config.downstream_address.clone(),
-                sv1_listen_port: self.config.downstream_port,
-            };
-            let rpc_cancel = cancellation_token.clone();
-            task_manager.spawn(async move {
-                rpc::run_rpc_handler(rpc_ep, rpc_config, std::time::Instant::now(), rpc_cancel)
-                    .await;
-            });
-            info!("[ehash-rpc] RPC handler task spawned");
-        }
+        let (rpc_miner_count, rpc_upstream_connected) = {
+            let miner_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let upstream_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some(rpc_ep) = connector_output.rpc_endpoint {
+                let rpc_config = rpc::RpcConfig {
+                    sv1_listen_host: self.config.downstream_address.clone(),
+                    sv1_listen_port: self.config.downstream_port,
+                    connected_miners: miner_count.clone(),
+                    upstream_connected: upstream_connected.clone(),
+                };
+                let rpc_cancel = cancellation_token.clone();
+                task_manager.spawn(async move {
+                    rpc::run_rpc_handler(rpc_ep, rpc_config, std::time::Instant::now(), rpc_cancel)
+                        .await;
+                });
+                info!("[ehash-rpc] RPC handler task spawned");
+            }
+            (miner_count, upstream_connected)
+        };
 
         let downstream_addr: SocketAddr = SocketAddr::new(
             self.config.downstream_address.parse().unwrap(),
@@ -227,6 +234,26 @@ impl TranslatorSv2 {
             self.shutdown_notify.notify_waiters();
             self.is_alive.store(false, Ordering::Relaxed);
             return;
+        }
+
+        #[cfg(feature = "iroh-transport")]
+        rpc_upstream_connected.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // Periodically update the miner count for the RPC handler
+        #[cfg(feature = "iroh-transport")]
+        {
+            let downstreams = sv1_server.downstreams.clone();
+            let miner_count = rpc_miner_count.clone();
+            let count_token = cancellation_token.clone();
+            task_manager.spawn(async move {
+                loop {
+                    miner_count.store(downstreams.len() as u32, std::sync::atomic::Ordering::Relaxed);
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        _ = count_token.cancelled() => break,
+                    }
+                }
+            });
         }
 
         info!("Launching ChannelManager tasks...");

@@ -43,8 +43,6 @@ pub mod ehash_mint;
 pub mod error;
 #[cfg(feature = "iroh-transport")]
 pub mod iroh_admin;
-#[cfg(feature = "iroh-transport")]
-pub mod mobile_rpc;
 mod io_task;
 pub mod jd_mode;
 mod job_declarator;
@@ -305,65 +303,6 @@ impl JobDeclaratorClient {
                         info!("Monitoring server task exited and signaled fallback coordinator");
                     }
                 });
-            }
-        }
-
-        // Start mobile RPC handler (companion app) if iroh is configured
-        #[cfg(feature = "iroh-transport")]
-        {
-            if let Some(iroh_config) = self.config.iroh_downstream() {
-                if iroh_config.enabled {
-                    use std::sync::atomic::AtomicU64;
-                    use stratum_apps::network_helpers::iroh::endpoint::{
-                        build_endpoint, EndpointBuildConfig,
-                    };
-
-                    let secret_key_path = iroh_config
-                        .secret_key_path
-                        .clone()
-                        .unwrap_or_else(|| std::path::PathBuf::from("./jdc-iroh-secret.ed25519"));
-
-                    let ep_cfg = EndpointBuildConfig {
-                        alpns: vec![mobile_rpc::ALPN_EHASH_RPC_V1.to_vec()],
-                        secret_key_path,
-                        ..Default::default()
-                    };
-
-                    match build_endpoint(&ep_cfg).await {
-                        Ok(ep) => {
-                            let rpc_config = mobile_rpc::MobileRpcConfig {
-                                is_mining: Arc::new(AtomicBool::new(false)),
-                                hashrate_hps: Arc::new(AtomicU64::new(0)),
-                                shares_submitted: Arc::new(AtomicU64::new(0)),
-                                shares_accepted: Arc::new(AtomicU64::new(0)),
-                                upstream_name: "unknown".to_string(),
-                                mode: if self.config.mode == config::ConfigJDCMode::PoolMining {
-                                    "pool"
-                                } else {
-                                    "jd"
-                                }
-                                .to_string(),
-                            };
-                            let rpc_cancel = self.cancellation_token.clone();
-                            task_manager.spawn(async move {
-                                mobile_rpc::run_mobile_rpc_handler(
-                                    ep,
-                                    rpc_config,
-                                    std::time::Instant::now(),
-                                    rpc_cancel,
-                                )
-                                .await;
-                            });
-                            info!("[ehash-mobile-rpc] Mobile RPC handler spawned");
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = ?e,
-                                "[ehash-mobile-rpc] Failed to build RPC endpoint; mobile app will not connect"
-                            );
-                        }
-                    }
-                }
             }
         }
 

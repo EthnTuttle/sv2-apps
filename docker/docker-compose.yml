@@ -59,7 +59,7 @@ services:
         exec /app/translator_sv2
       '
     ports:
-      - "34255:34255"
+      - "3333:3333"
       - "9092:9092"  # Monitoring HTTP API & Prometheus metrics
     restart: unless-stopped
     profiles:

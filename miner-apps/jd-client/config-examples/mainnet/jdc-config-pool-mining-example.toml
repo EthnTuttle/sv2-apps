@@ -44,5 +44,5 @@ pool_port = 3333
 [ehash_mint]
 enabled = true
 address = "127.0.0.1"
-port = 6000
+port = 34266
 authority_pubkey = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"

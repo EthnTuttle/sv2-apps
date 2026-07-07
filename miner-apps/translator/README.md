@@ -28,7 +28,7 @@ The translator uses TOML configuration files with the following structure:
 ```toml
 # Downstream SV1 Connection (where miners connect)
 downstream_address = "0.0.0.0"
-downstream_port = 34255
+downstream_port = 3333
 
 # Protocol Version Support
 max_supported_version = 2
@@ -160,7 +160,7 @@ For connecting to a local SV2 pool server:
 
 ```toml
 downstream_address = "0.0.0.0"
-downstream_port = 34255
+downstream_port = 3333
 user_identity = "miner_farm_1"
 verify_payout = false
 aggregate_channels = true
@@ -181,7 +181,7 @@ For production environments with failover:
 
 ```toml
 downstream_address = "0.0.0.0"
-downstream_port = 34255
+downstream_port = 3333
 user_identity = "production_farm"
 verify_payout = false
 aggregate_channels = true

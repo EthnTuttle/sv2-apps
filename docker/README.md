@@ -166,7 +166,7 @@ If something behaves weirdly, 99% of the time your `docker_env` is the culprit.
 
 ### **tproxy_sv2**
 
-* Port **34255**
+* Port **3333** (SV1 stratum — miners connect here)
 * Upstream target (JDC or pool) is set with `TPROXY__UPSTREAM_<NAME>__*` and defaults to
   `jd_client_sv2`. For the `pool_and_miner_apps_no_jd` profile, point it at `pool_sv2:3333` instead.
 * `TPROXY__MINER_TELEMETRY__CIDRS` is the LAN subnet containing connected SV1 miners' web/API addresses

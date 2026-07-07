@@ -704,7 +704,7 @@ mod tests {
         let toml = format!(
             r#"
             downstream_address = "0.0.0.0"
-            downstream_port = 34255
+            downstream_port = 3333
             max_supported_version = 2
             min_supported_version = 2
             downstream_extranonce2_size = 8

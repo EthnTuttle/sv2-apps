@@ -533,10 +533,25 @@ impl Sv1Server {
             .downstream_data
             .super_safe_lock(|data| data.channel_id);
         if channel_id.is_none() {
-            let is_first_message = downstream
-                .downstream_data
-                .super_safe_lock(|d| d.queued_sv1_handshake_messages.is_empty());
-            if is_first_message {
+            let is_authorize = is_mining_authorize(&downstream_message);
+            // In non-aggregated mode, defer channel open until after authorize so the
+            // miner's username (which may contain their hpub) is available for per-miner
+            // token attribution. In aggregated mode, open on first message (subscribe)
+            // since the config hpub is always used.
+            let should_open = if self.mode.is_non_aggregated() {
+                is_authorize
+            } else {
+                downstream
+                    .downstream_data
+                    .super_safe_lock(|d| d.queued_sv1_handshake_messages.is_empty())
+            };
+            if should_open {
+                // Process authorize first so authorized_worker_name is set
+                if is_authorize {
+                    let _ = self
+                        .clone()
+                        .handle_message(Some(downstream_id), downstream_message.clone());
+                }
                 self.handle_open_channel_request(downstream_id).await?;
                 debug!(
                     "Down: Sent OpenChannel request for downstream {}",
@@ -1007,14 +1022,31 @@ impl Sv1Server {
         };
 
         let miner_id = self.miner_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let user_identity = self.user_identity();
-        // SRI patterns use `/`-delimited segments for payout mode parsing, so appending
-        // a suffix would break pool-side validation.
-        // See: https://github.com/stratum-mining/sv2-apps/issues/369
-        let user_identity = if user_identity.starts_with("sri/") {
-            user_identity.clone()
+
+        // In non-aggregated mode, prefer the miner's own SV1 authorize username
+        // (which may contain their hpub for per-miner token attribution).
+        // Fall back to the configured upstream user_identity.
+        let miner_worker_name = downstream
+            .downstream_data
+            .safe_lock(|d| d.authorized_worker_name.clone())
+            .map_err(TproxyError::shutdown)?;
+
+        let user_identity = if self.mode.is_non_aggregated() && !miner_worker_name.is_empty() {
+            info!(
+                "Using miner's SV1 username as channel identity: {}",
+                miner_worker_name
+            );
+            miner_worker_name
         } else {
-            format!("{user_identity}.miner{miner_id}")
+            let base = self.user_identity();
+            // SRI patterns use `/`-delimited segments for payout mode parsing, so appending
+            // a suffix would break pool-side validation.
+            // See: https://github.com/stratum-mining/sv2-apps/issues/369
+            if base.starts_with("sri/") {
+                base.clone()
+            } else {
+                format!("{base}.miner{miner_id}")
+            }
         };
 
         downstream

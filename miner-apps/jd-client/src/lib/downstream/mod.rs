@@ -11,6 +11,7 @@ use std::net::IpAddr;
 
 use async_channel::{unbounded, Receiver, Sender};
 use crate::ehash_mint::RegisterChannelPubkeyData;
+use crate::utils::DownstreamMessage;
 use stratum_apps::{
     bitcoin_core_sv2::common::template_distribution_protocol::CancellationToken,
     channel_utils::ReceiverCleanup,
@@ -51,7 +52,7 @@ mod extensions_message_handler;
 #[derive(Clone)]
 pub struct DownstreamIo {
     channel_manager_sender: Sender<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
-    channel_manager_receiver: Receiver<(Mining<'static>, Option<Vec<Tlv>>)>,
+    channel_manager_receiver: Receiver<DownstreamMessage>,
     downstream_sender: Sender<Sv2Frame>,
     downstream_receiver: Receiver<Sv2Frame>,
     /// Sender for ehash extension messages (RegisterChannelPubkey) to channel manager.
@@ -164,7 +165,7 @@ impl Downstream {
         channel_id_factory: AtomicU32,
         group_channel: GroupChannel<'static>,
         channel_manager_sender: Sender<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
-        channel_manager_receiver: Receiver<(Mining<'static>, Option<Vec<Tlv>>)>,
+        channel_manager_receiver: Receiver<DownstreamMessage>,
         noise_stream: NoiseTcpStream<Message>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
@@ -231,7 +232,7 @@ impl Downstream {
         channel_id_factory: AtomicU32,
         group_channel: GroupChannel<'static, DefaultJobStore<ExtendedJob<'static>>>,
         channel_manager_sender: Sender<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
-        channel_manager_receiver: Receiver<(Mining<'static>, Option<Vec<Tlv>>)>,
+        channel_manager_receiver: Receiver<DownstreamMessage>,
         conn_pair: stratum_apps::network_helpers::transport::ConnPair<Message>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
@@ -476,10 +477,7 @@ impl Downstream {
         {
             Ok(msg) => msg,
             Err(e) => {
-                warn!(
-                    ?e,
-                    "Channel manager receiver closed - disconnecting downstream"
-                );
+                warn!(?e, "Channel manager receiver closed - disconnecting downstream");
                 return Err(JDCError::disconnect(
                     JDCErrorKind::ChannelErrorReceiver(e),
                     self.downstream_id,

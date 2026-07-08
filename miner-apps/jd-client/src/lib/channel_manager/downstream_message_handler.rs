@@ -115,7 +115,7 @@ impl RouteMessageTo<'_> {
                     .downstream_sender
                     .get_cloned(&downstream_id);
                 if let Some(sender) = sender {
-                    sender.send((message.into_static(), None)).await?;
+                    sender.send((message.into_static(), None)).map_err(|_| JDCErrorKind::ChannelErrorSender)?;
                 } else {
                     debug!("Dropping message for downstream {downstream_id}: no longer connected");
                 }

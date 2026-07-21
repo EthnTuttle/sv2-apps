@@ -1211,6 +1211,7 @@ mod tests {
             vec![],
             vec![],
             TproxyMode::Aggregated,
+            None,
             #[cfg(feature = "monitoring")]
             true,
         ));

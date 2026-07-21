@@ -10,7 +10,7 @@ use stratum_apps::stratum_core::{
     parsers_sv2::{JobDeclaration, Mining, TemplateDistribution, Tlv},
     template_distribution_sv2::*,
 };
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     channel_manager::{ChannelManager, DeclaredJob},

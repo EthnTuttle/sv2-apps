@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
-use bitcoin_core_sv2::template_distribution_protocol::CancellationToken;
+use stratum_apps::bitcoin_core_sv2::common::template_distribution_protocol::CancellationToken;
 use stratum_apps::{fallback_coordinator::FallbackCoordinator, task_manager::TaskManager, utils::types::Sv2Frame};
 
 use crate::{error::JDCErrorKind, upstream::Upstream, utils::UpstreamEntry};

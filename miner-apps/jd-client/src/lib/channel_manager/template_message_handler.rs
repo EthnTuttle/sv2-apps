@@ -519,7 +519,7 @@ impl HandleTemplateDistributionMessagesFromServerAsync for ChannelManager {
         if get_jd_mode() == JdMode::SoloMining {
             let prev_hash_bytes: [u8; 32] = msg
                 .prev_hash
-                .inner_as_ref()
+                .as_ref()
                 .try_into()
                 .expect("prev_hash should be 32 bytes");
 

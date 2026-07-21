@@ -703,6 +703,8 @@ impl HandleMiningMessagesFromServerAsync for ChannelManager {
                 messages.push((downstream_id, Mining::NewExtendedMiningJob(forwarded_job)).into());
             }
 
+            // Update job_id → template_id mappings for all channels
+            if !is_future {
                 downstream.standard_channels.for_each(|channel_id, _| {
                     self.downstream_channel_id_and_job_id_to_template_id.insert(
                         (downstream_id, channel_id, pool_job_id).into(),

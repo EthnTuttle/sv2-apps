@@ -20,12 +20,14 @@ opt-level = 1
 
 # Workspace dependencies required by stratum fork crates (e.g. sv1_api uses workspace = true)
 [workspace.dependencies]
+bitcoin = "0.32.5"
 bitcoin_hashes = "0.3.2"
 byteorder = "1.2.7"
 serde = { version = "1.0.89", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.64", default-features = false, features = ["alloc"] }
 tracing = "0.1"
 quickcheck = ">= 1.0.3, < 1.1"
+quickcheck_macros = ">= 1.0.0, < 1.1"
 
 # Patch all stratum crates to use our local fork (ehash support, PoolMining share validation)
 [patch.crates-io]

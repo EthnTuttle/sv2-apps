@@ -62,6 +62,9 @@ pub struct DownstreamIo {
 impl DownstreamIo {
     fn close(&self) {
         self.downstream_sender.close();
+        // The channel_manager_receiver is an async_channel receiver (not a tokio
+        // mpsc guarded by a mutex), so close_and_drain() is safe from any context
+        // and inherently avoids the blocking_lock panic that motivated cfcb90bd.
         self.channel_manager_receiver.close_and_drain();
         self.downstream_receiver.close_and_drain();
     }

@@ -1050,7 +1050,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     // Compute actual difficulty ratio from the share hash itself.
                     // This measures how lucky this specific hash was relative to the
                     // network target, enabling lucky shares to land in higher tranches.
-                    let network_target_bytes = prev_hash.target.inner_as_ref();
+                    let network_target_bytes = prev_hash.target.as_ref();
                     let difficulty_ratio = difficulty_ratio_from_hash(&share_hash, network_target_bytes)
                         .unwrap_or(0.0);
 
@@ -1435,7 +1435,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                 // Send share report to ehash-mint if configured
                 if let Some(share_hash) = ehash_share_hash {
                     // Compute actual difficulty ratio from the share hash itself.
-                    let network_target_bytes = prev_hash.target.inner_as_ref();
+                    let network_target_bytes = prev_hash.target.as_ref();
                     let difficulty_ratio = difficulty_ratio_from_hash(&share_hash, network_target_bytes)
                         .unwrap_or(0.0);
 
@@ -1679,7 +1679,7 @@ impl ChannelManager {
     ) -> Result<(), <Self as HandleMiningMessagesFromClientAsync>::Error> {
         let nominal_hash_rate = msg.nominal_hash_rate;
         let requested_max_target =
-            Target::from_le_bytes(msg.max_target.inner_as_ref().try_into().unwrap());
+            Target::from_le_bytes(msg.max_target.as_ref().try_into().unwrap());
         let requested_min_rollable_extranonce_size = msg.min_extranonce_size;
 
         let build_error = |code: &str| {

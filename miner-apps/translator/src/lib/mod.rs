@@ -329,6 +329,16 @@ impl TranslatorSv2 {
                                     self.config.downstream_difficulty_config.enable_vardiff,
                                 ));
 
+                                // Reset the per-upstream "tried" flags so previously-connected
+                                // upstreams are eligible for reconnection during a genuine
+                                // upstream fallback (e.g. the pool/JDC link dropped). Without this,
+                                // a single-upstream setup would skip the flagged upstream and shut
+                                // down. Downstream (miner) disconnects no longer reach this path —
+                                // their forward failures are logged, not escalated to fallback.
+                                for upstream_entry in upstream_addresses.iter_mut() {
+                                    upstream_entry.tried_or_flagged = false;
+                                }
+
                                 if let Err(e) = self.initialize_upstream(
                                     &mut upstream_addresses,
                                     connector.clone(),

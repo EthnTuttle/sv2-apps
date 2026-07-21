@@ -691,12 +691,22 @@ impl TranslatorRuntime<Running> {
 
         let fresh_fallback_coordinator = FallbackCoordinator::new();
 
+        // Reset the per-upstream "tried" flags so previously-connected upstreams are
+        // eligible for reconnection during a genuine upstream fallback (e.g. the pool/JDC
+        // link dropped). Without this, a single-upstream setup would skip the flagged
+        // upstream and shut down. Downstream (miner) disconnects never reach this path:
+        // their forward failures are logged, not escalated to fallback.
+        let mut upstream_addresses = self.upstream_addresses;
+        for upstream_entry in upstream_addresses.iter_mut() {
+            upstream_entry.tried_or_flagged = false;
+        }
+
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
             fallback_coordinator: fresh_fallback_coordinator,
             task_manager: self.task_manager,
             translator: self.translator,
-            upstream_addresses: self.upstream_addresses,
+            upstream_addresses,
             connector: self.connector,
             #[cfg(feature = "iroh-transport")]
             rpc_status: self.rpc_status,

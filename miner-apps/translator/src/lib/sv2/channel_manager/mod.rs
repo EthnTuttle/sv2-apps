@@ -720,7 +720,9 @@ impl ChannelManager {
                     .await
                     .map_err(|e| {
                         error!("Failed to send open channel message to upstream: {:?}", e);
-                        TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+                        // Downstream-origin forward failure: log only, do not tear down
+                        // the upstream. Genuine upstream loss is caught by handle_upstream_frame.
+                        TproxyError::log(TproxyErrorKind::ChannelErrorSender)
                     })?;
             }
             MiningOwned::SubmitSharesExtended(mut m) => {
@@ -907,7 +909,8 @@ impl ChannelManager {
                                     "Failed to send submit shares extended message to upstream: {:?}",
                                     e
                                 );
-                                TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+                                // Downstream-origin forward failure: log only, do not tear down upstream.
+                                TproxyError::log(TproxyErrorKind::ChannelErrorSender)
                             })?;
                         sent = true;
                     }
@@ -926,7 +929,8 @@ impl ChannelManager {
                                 "Failed to send submit shares extended message to upstream: {:?}",
                                 e
                             );
-                            TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+                            // Downstream-origin forward failure: log only, do not tear down upstream.
+                            TproxyError::log(TproxyErrorKind::ChannelErrorSender)
                         })?;
                 }
             }
@@ -974,7 +978,8 @@ impl ChannelManager {
                     .await
                     .map_err(|e| {
                         error!("Failed to send UpdateChannel message to upstream: {:?}", e);
-                        TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+                        // Downstream-origin forward failure: log only, do not tear down upstream.
+                        TproxyError::log(TproxyErrorKind::ChannelErrorSender)
                     })?;
             }
             MiningOwned::CloseChannel(m) => {
@@ -1034,7 +1039,8 @@ impl ChannelManager {
                         .await
                         .map_err(|e| {
                             error!("Failed to send CloseChannel message to upstream: {:?}", e);
-                            TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+                            // Downstream-origin forward failure: log only, do not tear down upstream.
+                            TproxyError::log(TproxyErrorKind::ChannelErrorSender)
                         })?;
                 }
             }

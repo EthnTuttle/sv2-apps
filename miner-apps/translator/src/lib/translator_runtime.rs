@@ -564,6 +564,25 @@ impl TranslatorRuntime<UpstreamReady> {
             });
         }
 
+        // Side-channel for per-miner RegisterChannelPubkey: the SV1 server opens the
+        // upstream channel before the hpub username is known and later forwards
+        // `(channel_id, hpub)` here once authorize arrives, so the ChannelManager can
+        // relay it upstream. Rewired on every (re)start since both ends are rebuilt
+        // on fallback.
+        let (register_pubkey_sender, register_pubkey_receiver) = async_channel::unbounded();
+        self.state
+            .sv1_server
+            .set_register_pubkey_sender(register_pubkey_sender);
+        self.state
+            .channel_manager
+            .clone()
+            .spawn_register_pubkey_listener(
+                register_pubkey_receiver,
+                self.translator.cancellation_token.clone(),
+                self.fallback_coordinator.token(),
+                self.task_manager.clone(),
+            );
+
         info!("Launching ChannelManager tasks...");
         ChannelManager::run_channel_manager_tasks(
             self.state.channel_manager.clone(),

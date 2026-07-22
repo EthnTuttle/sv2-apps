@@ -247,6 +247,14 @@ pub struct Sv1Server {
     user_identity: Arc<OnceLock<String>>,
     /// Jobs received before their prevhash — sent once SetNewPrevHash arrives
     pending_jobs: SharedMap<ChannelId, NewExtendedMiningJobOwned>,
+    /// Side-channel used to ask the ChannelManager to emit a per-miner
+    /// `RegisterChannelPubkey` to upstream once `mining.authorize` supplies the
+    /// miner's hpub username. The upstream channel is opened by the first SV1 setup
+    /// request (so the subscribe response can carry the extranonce), which usually
+    /// happens before the authorize username is known — so per-miner hpub
+    /// attribution is sent as a follow-up once authorize arrives.
+    /// Unset in tests / when the ehash side-channel is not wired.
+    register_pubkey_sender: Arc<OnceLock<Sender<(ChannelId, ehash_core::EhashPubkey)>>>,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -457,6 +465,7 @@ impl Sv1Server {
             mode,
             user_identity: Arc::new(OnceLock::new()),
             pending_jobs: SharedMap::new(),
+            register_pubkey_sender: Arc::new(OnceLock::new()),
         }
     }
 
@@ -464,6 +473,15 @@ impl Sv1Server {
         self.user_identity
             .set(user_identity)
             .expect("user identity already set");
+    }
+
+    /// Wires the side-channel used to emit per-miner `RegisterChannelPubkey`
+    /// messages to upstream once `mining.authorize` supplies the miner's hpub.
+    pub fn set_register_pubkey_sender(
+        &self,
+        sender: Sender<(ChannelId, ehash_core::EhashPubkey)>,
+    ) {
+        let _ = self.register_pubkey_sender.set(sender);
     }
 
     fn user_identity(&self) -> &String {
@@ -868,6 +886,12 @@ impl Sv1Server {
                                 )
                             })?;
                     }
+                    // The channel is opened by the first setup request, before authorize
+                    // supplies the miner's username; once authorize has set it, emit the
+                    // per-miner RegisterChannelPubkey upstream.
+                    if setup_request == Sv1SetupRequest::Authorize {
+                        self.register_miner_pubkey_on_authorize(downstream_id).await;
+                    }
                 }
             }
             Ok(None) => {
@@ -1118,6 +1142,65 @@ impl Sv1Server {
             self.pending_jobs.insert(m.channel_id, m);
         }
         Ok(())
+    }
+
+    /// Emits a per-miner `RegisterChannelPubkey` to upstream once `mining.authorize`
+    /// has supplied the miner's hpub username.
+    ///
+    /// The upstream channel is opened by the first SV1 setup request, before the authorize
+    /// username (and therefore the miner's hpub) is known. In non-aggregated mode
+    /// the ChannelManager's channel-open path can only fall back to the configured
+    /// translator hpub. To preserve per-miner token attribution we parse the hpub
+    /// from the authorize username here and forward it — together with the now-known
+    /// channel_id — to the ChannelManager over the `register_pubkey_sender`
+    /// side-channel, which relays it upstream via `send_register_channel_pubkey`.
+    ///
+    /// This is a no-op in aggregated mode (the ChannelManager already registers the
+    /// configured hpub at open), when the side-channel is not wired, when the
+    /// channel is not yet open, or when the username carries no valid hpub.
+    async fn register_miner_pubkey_on_authorize(&self, downstream_id: DownstreamId) {
+        if !self.mode.is_non_aggregated() {
+            return;
+        }
+        let Some(sender) = self.register_pubkey_sender.get() else {
+            return;
+        };
+        let Some(Ok((channel_id, worker_name))) = self.downstreams.with(&downstream_id, |downstream| {
+            downstream
+                .downstream_data
+                .with(|d| (d.channel_id, d.sv1_username.clone()))
+        }) else {
+            debug!(
+                "RegisterChannelPubkey skipped: downstream {} no longer present",
+                downstream_id
+            );
+            return;
+        };
+        let Some(channel_id) = channel_id else {
+            debug!(
+                "RegisterChannelPubkey skipped: channel not open yet for downstream {}",
+                downstream_id
+            );
+            return;
+        };
+        let Some(hpub) = ehash_core::parse_hpub_from_username(&worker_name) else {
+            debug!(
+                "RegisterChannelPubkey skipped: no hpub in username '{}' for downstream {}",
+                worker_name, downstream_id
+            );
+            return;
+        };
+        if let Err(e) = sender.send((channel_id, hpub)).await {
+            warn!(
+                "Failed to forward RegisterChannelPubkey request to ChannelManager: {:?}",
+                e
+            );
+        } else {
+            debug!(
+                "Requested per-miner RegisterChannelPubkey for downstream {} on channel {}",
+                downstream_id, channel_id
+            );
+        }
     }
 
     /// Handles messages received from the upstream SV2 server via the channel manager.

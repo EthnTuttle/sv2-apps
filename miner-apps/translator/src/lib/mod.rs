@@ -254,6 +254,18 @@ impl TranslatorSv2 {
             });
         }
 
+        // Side-channel for per-miner RegisterChannelPubkey: the SV1 server opens
+        // the upstream channel on `mining.subscribe` (before the hpub username is
+        // known) and later forwards `(channel_id, hpub)` here once authorize
+        // arrives, so the ChannelManager can relay it upstream.
+        let (register_pubkey_sender, register_pubkey_receiver) = unbounded();
+        sv1_server.set_register_pubkey_sender(register_pubkey_sender);
+        channel_manager.clone().spawn_register_pubkey_listener(
+            register_pubkey_receiver,
+            cancellation_token.clone(),
+            task_manager.clone(),
+        );
+
         info!("Launching ChannelManager tasks...");
         ChannelManager::run_channel_manager_tasks(
             channel_manager.clone(),
@@ -357,6 +369,17 @@ impl TranslatorSv2 {
                                     cancellation_token.cancel();
                                     break;
                                 }
+
+                                // Re-wire the per-miner RegisterChannelPubkey side-channel
+                                // for the freshly recreated sv1_server / channel_manager pair.
+                                let (register_pubkey_sender, register_pubkey_receiver) =
+                                    unbounded();
+                                sv1_server.set_register_pubkey_sender(register_pubkey_sender);
+                                channel_manager.clone().spawn_register_pubkey_listener(
+                                    register_pubkey_receiver,
+                                    cancellation_token.clone(),
+                                    task_manager.clone(),
+                                );
 
                                 info!("Launching ChannelManager tasks...");
                                 ChannelManager::run_channel_manager_tasks(

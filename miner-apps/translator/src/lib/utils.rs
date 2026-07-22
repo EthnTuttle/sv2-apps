@@ -278,6 +278,24 @@ pub(crate) fn is_mining_authorize(msg: &Message) -> bool {
     }
 }
 
+/// Check if Sv1 message is mining.subscribe
+pub(crate) fn is_mining_subscribe(msg: &Message) -> bool {
+    if let json_rpc::Message::StandardRequest(r) = &msg {
+        r.method == "mining.subscribe"
+    } else {
+        false
+    }
+}
+
+/// Check if Sv1 message is mining.configure
+pub(crate) fn is_mining_configure(msg: &Message) -> bool {
+    if let json_rpc::Message::StandardRequest(r) = &msg {
+        r.method == "mining.configure"
+    } else {
+        false
+    }
+}
+
 /// Truncates a string to [`MAX_USER_IDENTITY_BYTES`], respecting UTF-8 character boundaries.
 ///
 /// If the input string exceeds the limit, it is truncated at the last valid UTF-8 character

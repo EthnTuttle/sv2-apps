@@ -1012,6 +1012,45 @@ impl ChannelManager {
         Ok(())
     }
 
+    /// Spawns a task that relays per-miner `RegisterChannelPubkey` requests from the
+    /// SV1 server to upstream.
+    ///
+    /// In non-aggregated mode the upstream channel is opened on `mining.subscribe`,
+    /// before the miner's authorize username (and therefore its hpub) is known — so
+    /// the open-time registration can only use the configured fallback hpub. Once
+    /// `mining.authorize` supplies the hpub, the SV1 server forwards `(channel_id,
+    /// hpub)` over this side-channel and we emit the per-miner `RegisterChannelPubkey`
+    /// upstream, restoring per-miner token attribution.
+    pub fn spawn_register_pubkey_listener(
+        self: Arc<Self>,
+        receiver: Receiver<(ChannelId, ehash_core::EhashPubkey)>,
+        cancellation_token: CancellationToken,
+        task_manager: Arc<TaskManager>,
+    ) {
+        task_manager.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => {
+                        debug!("RegisterChannelPubkey listener: shutdown signal received");
+                        break;
+                    }
+                    res = receiver.recv() => {
+                        match res {
+                            Ok((channel_id, hpub)) => {
+                                self.send_register_channel_pubkey(channel_id, &hpub).await;
+                            }
+                            Err(_) => {
+                                debug!("RegisterChannelPubkey listener: channel closed, exiting");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Sends a RegisterChannelPubkey ehash extension message to upstream.
     ///
     /// This associates the miner's hpub with their upstream channel for ehash

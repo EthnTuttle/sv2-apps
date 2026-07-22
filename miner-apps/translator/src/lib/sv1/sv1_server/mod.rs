@@ -6,8 +6,8 @@ use crate::{
     error::{self, Action, LoopControl, TproxyError, TproxyErrorKind, TproxyResult},
     sv1::downstream::Downstream,
     utils::{
-        is_mining_authorize, SubmitShareWithChannelId, TproxyMode, AGGREGATED_CHANNEL_ID,
-        KEEPALIVE_JOB_ID_DELIMITER,
+        is_mining_authorize, is_mining_configure, is_mining_subscribe, SubmitShareWithChannelId,
+        TproxyMode, AGGREGATED_CHANNEL_ID, KEEPALIVE_JOB_ID_DELIMITER,
     },
 };
 use async_channel::{unbounded, Receiver, Sender};
@@ -139,6 +139,14 @@ pub struct Sv1Server {
     user_identity: Arc<OnceLock<String>>,
     /// Jobs received before their prevhash — sent once SetNewPrevHash arrives
     pending_jobs: Arc<DashMap<ChannelId, stratum_apps::stratum_core::parsers_sv2::Mining<'static>>>,
+    /// Side-channel used to ask the ChannelManager to emit a per-miner
+    /// `RegisterChannelPubkey` to upstream once `mining.authorize` supplies the
+    /// miner's hpub username. In non-aggregated mode the channel is opened on
+    /// `mining.subscribe` (so the subscribe response can carry the extranonce),
+    /// which happens before the authorize username is known — so per-miner
+    /// hpub attribution is sent as a follow-up once authorize arrives.
+    /// `None` in tests / when the ehash side-channel is not wired.
+    register_pubkey_sender: Arc<OnceLock<Sender<(ChannelId, ehash_core::EhashPubkey)>>>,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -314,6 +322,7 @@ impl Sv1Server {
             mode,
             user_identity: Arc::new(OnceLock::new()),
             pending_jobs: Arc::new(DashMap::new()),
+            register_pubkey_sender: Arc::new(OnceLock::new()),
         }
     }
 
@@ -321,6 +330,15 @@ impl Sv1Server {
         self.user_identity
             .set(user_identity)
             .expect("user identity already set");
+    }
+
+    /// Wires the side-channel used to emit per-miner `RegisterChannelPubkey`
+    /// messages to upstream once `mining.authorize` supplies the miner's hpub.
+    pub fn set_register_pubkey_sender(
+        &self,
+        sender: Sender<(ChannelId, ehash_core::EhashPubkey)>,
+    ) {
+        let _ = self.register_pubkey_sender.set(sender);
     }
 
     fn user_identity(&self) -> &String {
@@ -533,25 +551,64 @@ impl Sv1Server {
             .downstream_data
             .super_safe_lock(|data| data.channel_id);
         if channel_id.is_none() {
-            let is_authorize = is_mining_authorize(&downstream_message);
-            // In non-aggregated mode, defer channel open until after authorize so the
-            // miner's username (which may contain their hpub) is available for per-miner
-            // token attribution. In aggregated mode, open on first message (subscribe)
-            // since the config hpub is always used.
+            // Fix #1: answer `mining.configure` immediately, even before the
+            // upstream SV2 channel is open. Version-rolling negotiation does not
+            // depend on the channel, and the BIP310 SV1 handshake (mujina) blocks
+            // on the configure response before sending subscribe. Queuing it here
+            // (as every other pre-channel message is queued) would deadlock the
+            // handshake, so it must reach the wire now rather than being drained
+            // only after the channel opens.
+            if is_mining_configure(&downstream_message) {
+                let response = self
+                    .clone()
+                    .handle_message(Some(downstream_id), downstream_message);
+                match response {
+                    Ok(Some(response_msg)) => {
+                        debug!(
+                            "Down: Answering pre-channel mining.configure for downstream {}",
+                            downstream_id
+                        );
+                        downstream
+                            .downstream_io
+                            .downstream_sv1_sender
+                            .send(response_msg.into())
+                            .await
+                            .map_err(|error| {
+                                error!("Down: Failed to send configure response: {error:?}");
+                                TproxyError::disconnect(
+                                    TproxyErrorKind::ChannelErrorSender,
+                                    downstream_id,
+                                )
+                            })?;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        error!("Down: Error handling pre-channel mining.configure: {:?}", e);
+                        return Err(TproxyError::disconnect(e, downstream_id));
+                    }
+                }
+                return Ok(());
+            }
+
+            // Fix #2: open the upstream channel on `mining.subscribe` (not
+            // `mining.authorize`) so the subscribe RESPONSE can carry the
+            // channel's extranonce. Previously (non-aggregated) the open was
+            // deferred until authorize — but the miner blocks on the subscribe
+            // response and never sends authorize, so the channel never opened
+            // (~30s stall). Per-miner hpub attribution that the deferral used to
+            // protect is now preserved by emitting a `RegisterChannelPubkey` to
+            // upstream once authorize supplies the hpub username (see the
+            // authorize-completion paths below). In aggregated mode we keep the
+            // existing "open on first queued message" behavior.
+            let is_subscribe = is_mining_subscribe(&downstream_message);
             let should_open = if self.mode.is_non_aggregated() {
-                is_authorize
+                is_subscribe
             } else {
                 downstream
                     .downstream_data
                     .super_safe_lock(|d| d.queued_sv1_handshake_messages.is_empty())
             };
             if should_open {
-                // Process authorize first so authorized_worker_name is set
-                if is_authorize {
-                    let _ = self
-                        .clone()
-                        .handle_message(Some(downstream_id), downstream_message.clone());
-                }
                 self.handle_open_channel_request(downstream_id).await?;
                 debug!(
                     "Down: Sent OpenChannel request for downstream {}",
@@ -592,6 +649,10 @@ impl Sv1Server {
                         error!("Down: Failed to handle handshake completion: {:?}", e);
                         return Err(TproxyError::disconnect(e, downstream_id));
                     }
+                    // Channel was opened on subscribe; now that authorize has set the
+                    // worker name, emit the per-miner RegisterChannelPubkey upstream.
+                    self.register_miner_pubkey_on_authorize(downstream_id, &downstream)
+                        .await;
                 }
             }
             Ok(None) => {
@@ -740,6 +801,61 @@ impl Sv1Server {
         Ok(())
     }
 
+    /// Emits a per-miner `RegisterChannelPubkey` to upstream once `mining.authorize`
+    /// has supplied the miner's hpub username.
+    ///
+    /// The upstream channel is opened on `mining.subscribe`, before the authorize
+    /// username (and therefore the miner's hpub) is known. In non-aggregated mode
+    /// the ChannelManager's channel-open path can only fall back to the configured
+    /// translator hpub. To preserve per-miner token attribution we parse the hpub
+    /// from the authorize username here and forward it — together with the now-known
+    /// channel_id — to the ChannelManager over the `register_pubkey_sender`
+    /// side-channel, which relays it upstream via `send_register_channel_pubkey`.
+    ///
+    /// This is a no-op in aggregated mode (the ChannelManager already registers the
+    /// configured hpub at open), when the side-channel is not wired, when the
+    /// channel is not yet open, or when the username carries no valid hpub.
+    async fn register_miner_pubkey_on_authorize(
+        &self,
+        downstream_id: DownstreamId,
+        downstream: &Downstream,
+    ) {
+        if !self.mode.is_non_aggregated() {
+            return;
+        }
+        let Some(sender) = self.register_pubkey_sender.get() else {
+            return;
+        };
+        let (channel_id, worker_name) = downstream.downstream_data.super_safe_lock(|d| {
+            (d.channel_id, d.authorized_worker_name.clone())
+        });
+        let Some(channel_id) = channel_id else {
+            debug!(
+                "RegisterChannelPubkey skipped: channel not open yet for downstream {}",
+                downstream_id
+            );
+            return;
+        };
+        let Some(hpub) = ehash_core::parse_hpub_from_username(&worker_name) else {
+            debug!(
+                "RegisterChannelPubkey skipped: no hpub in username '{}' for downstream {}",
+                worker_name, downstream_id
+            );
+            return;
+        };
+        if let Err(e) = sender.send((channel_id, hpub)).await {
+            warn!(
+                "Failed to forward RegisterChannelPubkey request to ChannelManager: {:?}",
+                e
+            );
+        } else {
+            debug!(
+                "Requested per-miner RegisterChannelPubkey for downstream {} on channel {}",
+                downstream_id, channel_id
+            );
+        }
+    }
+
     /// Handles messages received from the upstream SV2 server via the channel manager.
     ///
     /// This method processes various SV2 messages including:
@@ -845,6 +961,14 @@ impl Sv1Server {
                                                     downstream_id,
                                                 ));
                                             }
+                                            // Authorize was queued before the channel opened; now
+                                            // that the worker name is set and the channel is open,
+                                            // emit the per-miner RegisterChannelPubkey upstream.
+                                            self.register_miner_pubkey_on_authorize(
+                                                downstream_id,
+                                                downstream.value(),
+                                            )
+                                            .await;
                                         }
                                     }
                                     Ok(None) => {

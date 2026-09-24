@@ -359,6 +359,7 @@ impl IrohRoleConfig {
 mod tests {
     use super::*;
     use crate::network_helpers::iroh::admission::AdmissionPolicy;
+    use crate::network_helpers::iroh::discovery::tests::env_lock;
     use iroh::SecretKey;
 
     /// Derive a deterministic [`EndpointId`] (and its base32 string form) from a
@@ -388,6 +389,7 @@ secret_key_path = "/tmp/test-key"
         assert_eq!(cfg.admission.mode, AdmissionMode::Open);
         assert!(cfg.admission.allowed_node_ids.is_empty());
 
+        let _env = env_lock();
         let resolved = cfg.resolve().expect("minimal resolve");
         assert!(matches!(
             resolved.admission.snapshot(),
@@ -450,6 +452,7 @@ allowed_node_ids = ["{s_a}"]
         assert_eq!(cfg.admission.mode, AdmissionMode::Whitelist);
         assert_eq!(cfg.admission.allowed_node_ids, vec![s_a.clone()]);
 
+        let _env = env_lock();
         let resolved = cfg.resolve().expect("full resolve");
         assert_eq!(
             resolved.endpoint_config.max_idle_timeout,
@@ -510,6 +513,7 @@ allowed_node_ids = ["{s_a}", "{s_b}"]
         );
 
         let cfg: IrohRoleConfig = toml::from_str(&raw).expect("parse");
+        let _env = env_lock();
         let resolved = cfg.resolve().expect("resolve");
         match resolved.admission.snapshot() {
             AdmissionPolicy::Whitelist(set) => {
@@ -535,6 +539,7 @@ allowed_node_ids = ["not-a-real-node-id"]
 "#;
 
         let cfg: IrohRoleConfig = toml::from_str(raw).expect("parse");
+        let _env = env_lock();
         let err = cfg.resolve().expect_err("invalid EndpointId must error");
         match err {
             IrohConfigError::InvalidEndpointId { value, .. } => {
@@ -564,6 +569,7 @@ allowed_node_ids = ["{s}"]
         );
 
         let cfg: IrohRoleConfig = toml::from_str(&raw).expect("parse");
+        let _env = env_lock();
         let resolved = cfg.resolve().expect("resolve");
         assert!(
             matches!(resolved.admission.snapshot(), AdmissionPolicy::Open),
@@ -585,6 +591,7 @@ mode = "whitelist"
 allowed_node_ids = []
 "#;
         let cfg: IrohRoleConfig = toml::from_str(raw).expect("parse");
+        let _env = env_lock();
         let resolved = cfg.resolve().expect("resolve");
         match resolved.admission.snapshot() {
             AdmissionPolicy::Whitelist(set) => assert!(set.is_empty()),
@@ -639,6 +646,7 @@ secret_key_path = "/tmp/key"
         );
 
         // Discovery defaults must match DiscoveryConfig::default().
+        let _env = env_lock();
         let resolved = cfg.resolve().expect("resolve");
         let default_discovery = DiscoveryConfig::default();
         assert_eq!(resolved.endpoint_config.discovery, default_discovery);

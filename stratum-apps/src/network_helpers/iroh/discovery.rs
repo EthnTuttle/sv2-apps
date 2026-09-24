@@ -350,15 +350,16 @@ fn parse_socket_addr(s: &str) -> Result<SocketAddr, DiscoveryConfigError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
-    /// Tests that mutate process-global env vars must not run in parallel.
-    /// Each env-touching test acquires this mutex for the duration of the
-    /// test (released on drop, including on panic). This is the in-tree
-    /// substitute for the `serial_test` crate; see the report for rationale.
-    fn env_lock() -> MutexGuard<'static, ()> {
+    /// Tests that mutate or read process-global env vars must not run in
+    /// parallel. Each env-touching test (including tests elsewhere in the
+    /// crate that call into [`DiscoveryConfig::resolve`]) acquires this mutex
+    /// for the duration of the test (released on drop, including on panic).
+    /// This is the in-tree substitute for the `serial_test` crate.
+    pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         // If a previous test panicked while holding the lock, treat the
         // poisoning as benign — the env state was restored by the EnvGuard
@@ -380,23 +381,26 @@ mod tests {
         fn set(var: &'static str, value: &str) -> Self {
             let prior = std::env::var(var).ok();
             // SAFETY: env mutation is serialized via `env_lock`.
-            std::env::set_var(var, value);
+            unsafe { std::env::set_var(var, value) };
             Self { var, prior }
         }
 
         fn unset(var: &'static str) -> Self {
             let prior = std::env::var(var).ok();
             // SAFETY: env mutation is serialized via `env_lock`.
-            std::env::remove_var(var);
+            unsafe { std::env::remove_var(var) };
             Self { var, prior }
         }
     }
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            match &self.prior {
-                Some(v) => std::env::set_var(self.var, v),
-                None => std::env::remove_var(self.var),
+            // SAFETY: env mutation is serialized via `env_lock`.
+            unsafe {
+                match &self.prior {
+                    Some(v) => std::env::set_var(self.var, v),
+                    None => std::env::remove_var(self.var),
+                }
             }
         }
     }

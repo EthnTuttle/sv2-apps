@@ -176,8 +176,16 @@ pub struct ShareReportData {
 pub struct ChainTipUpdateData {
     /// Previous block hash (32 bytes) - the new chain tip
     pub prev_hash: [u8; 32],
-    /// Block height of the new chain tip
+    /// Absolute Bitcoin block height of the new chain tip, decoded from the
+    /// BIP34 commitment in the template's coinbase prefix.
+    ///
+    /// `ehash_sv2::HEIGHT_UNKNOWN` (0) when it could not be derived.
     pub height: u64,
+    /// Compact target (nBits) of the new chain tip, from `SetNewPrevHash.n_bits`.
+    ///
+    /// The mint uses this to detect difficulty retargets and rotate keysets so
+    /// that shares from different difficulty epochs never share a payout pool.
+    pub n_bits: u32,
 }
 
 /// Message types that can be sent to ehash-mint.
@@ -653,7 +661,8 @@ async fn send_chain_tip_update(
     update: &ChainTipUpdateData,
 ) -> Result<(), String> {
     let prev_hash: U256 = update.prev_hash.into();
-    let message: EhashMessage<'static> = ChainTipUpdate::new(prev_hash, update.height).into();
+    let message: EhashMessage<'static> =
+        ChainTipUpdate::new(prev_hash, update.height, update.n_bits).into();
     send_ehash_message(writer, message).await
 }
 
@@ -1058,9 +1067,93 @@ pub fn difficulty_ratio_from_hash(share_hash_le: &[u8; 32], network_target_le: &
     Some(ratio)
 }
 
+/// Decode the absolute block height committed in a coinbase scriptSig prefix (BIP34).
+///
+/// `NewTemplate::coinbase_prefix` is the leading bytes of the coinbase input's
+/// scriptSig, which BIP34 requires to begin with a push of the block height as a
+/// minimally-encoded `CScriptNum` (little-endian, sign-magnitude).
+///
+/// Returns `None` when the prefix is empty, uses an opcode that is not a height
+/// push, or is truncated. Callers should fall back to
+/// [`ehash_sv2::HEIGHT_UNKNOWN`] in that case rather than guessing.
+pub fn bip34_height_from_coinbase_prefix(prefix: &[u8]) -> Option<u64> {
+    let (&opcode, rest) = prefix.split_first()?;
+
+    match opcode {
+        // OP_0 — height 0 (genesis; never seen in a template, but well-defined).
+        0x00 => Some(0),
+        // OP_PUSHBYTES_1..=OP_PUSHBYTES_4: `opcode` little-endian bytes follow.
+        // Wider pushes are not a valid minimal encoding of any real height.
+        len @ 0x01..=0x04 => {
+            let len = len as usize;
+            let bytes = rest.get(..len)?;
+            // Sign-magnitude: the top bit of the most significant byte is the sign.
+            // A negative height is nonsense, so reject rather than mis-decode.
+            if bytes[len - 1] & 0x80 != 0 {
+                return None;
+            }
+            let mut height: u64 = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                height |= (b as u64) << (8 * i);
+            }
+            Some(height)
+        }
+        // OP_1..=OP_16 encode heights 1..=16 (regtest only).
+        0x51..=0x60 => Some((opcode - 0x50) as u64),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bip34_height_decode() {
+        // Three-byte push, the common mainnet case: height 901_234 = 0x0DC072.
+        assert_eq!(
+            bip34_height_from_coinbase_prefix(&[0x03, 0x72, 0xc0, 0x0d]),
+            Some(901_234)
+        );
+        // Trailing bytes after the height push (extranonce, tag) are ignored.
+        assert_eq!(
+            bip34_height_from_coinbase_prefix(&[0x03, 0x72, 0xc0, 0x0d, 0xde, 0xad, 0xbe, 0xef]),
+            Some(901_234)
+        );
+        // Single-byte push.
+        assert_eq!(bip34_height_from_coinbase_prefix(&[0x01, 0x7f]), Some(127));
+        // Two-byte push, needed once the high bit of the low byte is set.
+        assert_eq!(
+            bip34_height_from_coinbase_prefix(&[0x02, 0x80, 0x00]),
+            Some(128)
+        );
+        // Four-byte push.
+        assert_eq!(
+            bip34_height_from_coinbase_prefix(&[0x04, 0x01, 0x02, 0x03, 0x04]),
+            Some(0x0403_0201)
+        );
+        // Small-integer opcodes (regtest).
+        assert_eq!(bip34_height_from_coinbase_prefix(&[0x51]), Some(1));
+        assert_eq!(bip34_height_from_coinbase_prefix(&[0x60]), Some(16));
+        assert_eq!(bip34_height_from_coinbase_prefix(&[0x00]), Some(0));
+    }
+
+    #[test]
+    fn test_bip34_height_decode_rejects_malformed() {
+        // Empty prefix.
+        assert_eq!(bip34_height_from_coinbase_prefix(&[]), None);
+        // Truncated push: claims 3 bytes, supplies 2.
+        assert_eq!(bip34_height_from_coinbase_prefix(&[0x03, 0x72, 0xc0]), None);
+        // Negative CScriptNum — sign bit set on the most significant byte.
+        assert_eq!(bip34_height_from_coinbase_prefix(&[0x01, 0x81]), None);
+        // Push too wide to be a height.
+        assert_eq!(
+            bip34_height_from_coinbase_prefix(&[0x05, 0x01, 0x02, 0x03, 0x04, 0x05]),
+            None
+        );
+        // Not a push opcode at all.
+        assert_eq!(bip34_height_from_coinbase_prefix(&[0xac, 0x01]), None);
+    }
 
     #[test]
     fn test_pubkey_store() {

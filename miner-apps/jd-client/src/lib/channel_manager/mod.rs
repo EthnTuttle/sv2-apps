@@ -342,9 +342,6 @@ pub struct ChannelManager {
     /// Timeout in seconds for receiving RegisterChannelPubkey after channel open.
     /// If exceeded, the downstream is disconnected.
     pub ehash_pubkey_timeout_secs: u64,
-    /// Current estimated block height (incremented on each SetNewPrevHash).
-    /// This is an estimate - the actual height is not included in Sv2 messages.
-    pub estimated_block_height: Arc<AtomicU64>,
     /// Cached last job from upstream pool (PoolMining mode).
     pub last_pool_job: SharedLock<Option<NewExtendedMiningJobOwned>>,
     /// Cached last prevhash from upstream pool (PoolMining mode).
@@ -550,7 +547,6 @@ impl ChannelManager {
             ehash_report_sender,
             pending_ehash_shares: SharedMap::new(),
             ehash_pubkey_timeout_secs: config.ehash_pubkey_timeout_secs().unwrap_or(5),
-            estimated_block_height: Arc::new(AtomicU64::new(0)),
             last_pool_job: SharedLock::new(None),
             last_pool_prev_hash: SharedLock::new(None),
         };

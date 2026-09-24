@@ -8,6 +8,7 @@ use stratum_apps::stratum_core::{
     },
 };
 
+use ehash_sv2::HEIGHT_UNKNOWN;
 use stratum_apps::stratum_core::{
     bitcoin::{Amount, Transaction, consensus, hashes::Hash},
     channels_sv2::{chain_tip::ChainTip, outputs::deserialize_outputs},
@@ -20,7 +21,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     channel_manager::{ChannelManager, DeclaredJob},
-    ehash_mint::ChainTipUpdateData,
+    ehash_mint::{bip34_height_from_coinbase_prefix, ChainTipUpdateData},
     error::{self, JDCError, JDCErrorKind},
     jd_mode::{JdMode, get_jd_mode},
     utils::UpstreamState,
@@ -536,7 +537,8 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
             .map_err(JDCError::shutdown)?;
 
         // Send chain tip update to ehash-mint in solo mining mode.
-        // This enables confirmation counting and orphan detection.
+        // This enables confirmation counting, orphan detection, and
+        // difficulty-epoch separation of keysets.
         if get_jd_mode() == JdMode::SoloMining {
             let prev_hash_bytes: [u8; 32] = msg
                 .prev_hash
@@ -544,10 +546,36 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                 .try_into()
                 .expect("prev_hash should be 32 bytes");
 
-            let height = self.estimated_block_height.fetch_add(1, Ordering::Relaxed);
+            // Derive the absolute block height from the BIP34 commitment in the
+            // template's coinbase prefix. `SetNewPrevHash.template_id` names the
+            // template this prev hash activates, and the template's height is the
+            // height of the block being mined — i.e. one past the new tip.
+            //
+            // Falling back to HEIGHT_UNKNOWN (rather than a local counter) matters:
+            // the mint measures confirmation and expiry windows in absolute
+            // height, and a counter masquerading as one would make every window
+            // wrong. The mint ignores updates without a height.
+            let height = self
+                .template_store
+                .with(&msg.template_id, |template| {
+                    bip34_height_from_coinbase_prefix(template.coinbase_prefix.as_bytes())
+                })
+                .flatten()
+                .map(|template_height| template_height.saturating_sub(1))
+                .unwrap_or(HEIGHT_UNKNOWN);
+
+            if height == HEIGHT_UNKNOWN {
+                warn!(
+                    template_id = msg.template_id,
+                    "Could not decode BIP34 height for template; \
+                     sending chain tip update without a height"
+                );
+            }
+
             let update = ChainTipUpdateData {
                 prev_hash: prev_hash_bytes,
                 height,
+                n_bits: msg.n_bits,
             };
 
             self.ehash_report_sender.try_send_chain_tip(update);

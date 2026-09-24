@@ -172,11 +172,10 @@ pub async fn build_endpoint_with_key(
     let relay_mode = if !config.discovery.relay_enable {
         RelayMode::Disabled
     } else if let Some(url) = config.discovery.relay_url.as_deref() {
-        let parsed =
-            RelayUrl::from_str(url).map_err(|e| EndpointBuildError::InvalidRelayUrl {
-                url: url.to_string(),
-                source: e.to_string(),
-            })?;
+        let parsed = RelayUrl::from_str(url).map_err(|e| EndpointBuildError::InvalidRelayUrl {
+            url: url.to_string(),
+            source: e.to_string(),
+        })?;
         RelayMode::Custom(RelayMap::from(parsed))
     } else {
         RelayMode::Default
@@ -546,9 +545,9 @@ mod tests {
                 // Older / non-fallback behavior: clean structured error,
                 // no panic. Acceptable.
             }
-            Err(other) => panic!(
-                "expected Ok or Bind on port-in-use, got unexpected error: {other:?}"
-            ),
+            Err(other) => {
+                panic!("expected Ok or Bind on port-in-use, got unexpected error: {other:?}")
+            }
         }
     }
 }

@@ -50,10 +50,7 @@ impl TokioAsyncWrite for IrohDuplex {
         TokioAsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
     }
 
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
         TokioAsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
     }
 

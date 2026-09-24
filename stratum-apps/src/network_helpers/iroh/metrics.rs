@@ -26,14 +26,9 @@
 //! - The `record_*` / `observe_*` / `inc_*` / `dec_*` recording functions.
 //! - [`register`] for explicit registration with an external [`Registry`].
 
-use std::{
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{sync::OnceLock, time::Duration};
 
-use prometheus::{
-    HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
-};
+use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry};
 
 // ---------------------------------------------------------------------------
 // Label enums.
@@ -186,9 +181,7 @@ impl FallbackReason {
 /// Histogram bucket boundaries (seconds) tuned to share-submission timing.
 /// Plan §"Required metrics" specifies these literal values; do not tweak
 /// without updating the plan and any dashboards built off them.
-const HANDSHAKE_BUCKETS_SECS: &[f64] = &[
-    0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0,
-];
+const HANDSHAKE_BUCKETS_SECS: &[f64] = &[0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0];
 
 struct Collectors {
     connections_total: IntCounterVec,
@@ -399,12 +392,7 @@ pub fn record_fallback(role: Role, reason: FallbackReason) {
 ///
 /// `duration` is the QUIC handshake elapsed time, **not** including the inner
 /// SV2 Noise handshake — that's [`observe_noise_handshake`].
-pub fn observe_handshake(
-    role: Role,
-    direction: Direction,
-    outcome: Outcome,
-    duration: Duration,
-) {
+pub fn observe_handshake(role: Role, direction: Direction, outcome: Outcome, duration: Duration) {
     collectors()
         .handshake_duration
         .with_label_values(&[role.as_label(), direction.as_label(), outcome.as_label()])

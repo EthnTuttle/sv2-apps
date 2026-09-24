@@ -389,7 +389,10 @@ secret_key_path = "/tmp/test-key"
         assert!(cfg.admission.allowed_node_ids.is_empty());
 
         let resolved = cfg.resolve().expect("minimal resolve");
-        assert!(matches!(resolved.admission.snapshot(), AdmissionPolicy::Open));
+        assert!(matches!(
+            resolved.admission.snapshot(),
+            AdmissionPolicy::Open
+        ));
         assert_eq!(resolved.per_request_timeout, Duration::from_secs(30));
         assert!(
             resolved.endpoint_config.alpns.is_empty(),

@@ -104,7 +104,9 @@ impl BitcoinCoreSv2TDP {
                     "Failed to send RequestTransactionDataError message: {:?}",
                     e
                 );
-                return Err(BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage);
+                return Err(
+                    BitcoinCoreSv2TDPError::FailedToSendRequestTransactionDataResponseMessage,
+                );
             }
 
             return Ok(());

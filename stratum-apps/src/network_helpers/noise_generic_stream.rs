@@ -18,9 +18,7 @@ use std::time::Duration;
 use crate::network_helpers::Error;
 use stratum_core::{
     binary_sv2::{Deserialize, GetSize, Serialize},
-    codec_sv2::{
-        HandshakeRole, NoiseEncoder, StandardEitherFrame, StandardNoiseDecoder, State,
-    },
+    codec_sv2::{HandshakeRole, NoiseEncoder, StandardEitherFrame, StandardNoiseDecoder, State},
     framing_sv2::framing::HandShakeFrame,
     noise_sv2::{ELLSWIFT_ENCODING_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE},
 };
@@ -78,11 +76,7 @@ where
     /// performing the Noise handshake in the given `role`.
     ///
     /// `timeout` applies to each individual handshake read.
-    pub async fn new(
-        stream: S,
-        role: HandshakeRole,
-        timeout: Duration,
-    ) -> Result<Self, Error> {
+    pub async fn new(stream: S, role: HandshakeRole, timeout: Duration) -> Result<Self, Error> {
         let (mut reader, mut writer) = tokio::io::split(stream);
 
         let mut decoder = StandardNoiseDecoder::<Message>::new();

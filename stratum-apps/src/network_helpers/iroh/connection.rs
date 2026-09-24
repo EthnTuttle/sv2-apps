@@ -155,9 +155,7 @@ where
                 // we surface the error to the channel consumers via
                 // close_all() rather than blocking on a doomed read.
                 if let Some(reason) = conn_state.connection.close_reason() {
-                    warn!(
-                        "iroh reader: QUIC connection closed before read: {reason:?}"
-                    );
+                    warn!("iroh reader: QUIC connection closed before read: {reason:?}");
                     break;
                 }
 
@@ -203,9 +201,7 @@ where
         task::spawn(async move {
             loop {
                 if let Some(reason) = conn_state.connection.close_reason() {
-                    warn!(
-                        "iroh writer: QUIC connection closed before write: {reason:?}"
-                    );
+                    warn!("iroh writer: QUIC connection closed before write: {reason:?}");
                     break;
                 }
 

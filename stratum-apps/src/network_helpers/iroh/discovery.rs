@@ -161,7 +161,10 @@ impl std::fmt::Display for DiscoveryConfigError {
                 "invalid env var {var}={value}: expected true/false/1/0/yes/no"
             ),
             DiscoveryConfigError::InvalidOverride { entry, reason } => {
-                write!(f, "invalid SV2_IROH_CONNECT_OVERRIDES entry {entry}: {reason}")
+                write!(
+                    f,
+                    "invalid SV2_IROH_CONNECT_OVERRIDES entry {entry}: {reason}"
+                )
             }
             DiscoveryConfigError::InvalidEndpointId { value, source } => {
                 write!(f, "invalid EndpointId {value}: {source}")
@@ -301,19 +304,22 @@ fn parse_overrides_map(
 /// entries (and around `=`) is tolerated. An empty string yields an empty
 /// map; trailing commas are tolerated. Duplicate node IDs are tolerated and
 /// last-write-wins, matching `BTreeMap::insert` behavior.
-fn parse_overrides_env(raw: &str) -> Result<BTreeMap<EndpointId, SocketAddr>, DiscoveryConfigError> {
+fn parse_overrides_env(
+    raw: &str,
+) -> Result<BTreeMap<EndpointId, SocketAddr>, DiscoveryConfigError> {
     let mut out = BTreeMap::new();
     for entry in raw.split(',') {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
-        let (key, value) = entry.split_once('=').ok_or_else(|| {
-            DiscoveryConfigError::InvalidOverride {
-                entry: entry.to_string(),
-                reason: "expected `node_id=host:port`".to_string(),
-            }
-        })?;
+        let (key, value) =
+            entry
+                .split_once('=')
+                .ok_or_else(|| DiscoveryConfigError::InvalidOverride {
+                    entry: entry.to_string(),
+                    reason: "expected `node_id=host:port`".to_string(),
+                })?;
         let key = key.trim();
         let value = value.trim();
         if key.is_empty() || value.is_empty() {
@@ -498,8 +504,7 @@ mod tests {
         let raw = format!("{s_a}=192.0.2.5:34256, {s_b}=198.51.100.7:9000");
         let _g_o = EnvGuard::set(ENV_CONNECT_OVERRIDES, &raw);
 
-        let resolved =
-            DiscoveryConfig::resolve(DiscoveryConfigToml::default()).expect("resolve");
+        let resolved = DiscoveryConfig::resolve(DiscoveryConfigToml::default()).expect("resolve");
         assert_eq!(resolved.connection_overrides.len(), 2);
         assert_eq!(
             resolved.connection_overrides.get(&id_a),
@@ -526,10 +531,7 @@ mod tests {
             ..Default::default()
         };
 
-        let _g_o = EnvGuard::set(
-            ENV_CONNECT_OVERRIDES,
-            &format!("{s_b}=198.51.100.7:9000"),
-        );
+        let _g_o = EnvGuard::set(ENV_CONNECT_OVERRIDES, &format!("{s_b}=198.51.100.7:9000"));
 
         let resolved = DiscoveryConfig::resolve(toml).expect("resolve");
         // Only the env's single entry remains; the TOML map is gone.
@@ -651,10 +653,7 @@ mod tests {
         let _g = env_lock();
         let _restore = clear_all_env();
         let (_id_a, s_a) = sample_node_id_a();
-        let _g_o = EnvGuard::set(
-            ENV_CONNECT_OVERRIDES,
-            &format!("{s_a}=not-a-socket-addr"),
-        );
+        let _g_o = EnvGuard::set(ENV_CONNECT_OVERRIDES, &format!("{s_a}=not-a-socket-addr"));
         let err = DiscoveryConfig::resolve(DiscoveryConfigToml::default()).unwrap_err();
         assert!(
             matches!(err, DiscoveryConfigError::InvalidSocketAddr { .. }),
@@ -668,8 +667,7 @@ mod tests {
         let _g = env_lock();
         let _restore = clear_all_env();
         let _g_o = EnvGuard::set(ENV_CONNECT_OVERRIDES, "");
-        let resolved =
-            DiscoveryConfig::resolve(DiscoveryConfigToml::default()).expect("resolve");
+        let resolved = DiscoveryConfig::resolve(DiscoveryConfigToml::default()).expect("resolve");
         assert!(resolved.connection_overrides.is_empty());
     }
 }

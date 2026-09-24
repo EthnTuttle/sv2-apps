@@ -140,11 +140,7 @@ where
     async fn accept(&self) -> Result<(PeerIdentity, ConnPair<M>), Error> {
         // Step 1: take the next incoming attempt. `accept` returns `None`
         // when the endpoint is closed.
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or(Error::SocketClosed)?;
+        let incoming = self.endpoint.accept().await.ok_or(Error::SocketClosed)?;
 
         // Wrap steps 2..7 in the per-request timeout so a slow / slowloris
         // peer can't pin our accept loop.
@@ -152,11 +148,7 @@ where
             // Step 2: complete the QUIC handshake.
             let connection = incoming.await.map_err(|e| {
                 #[cfg(feature = "iroh-transport-monitoring")]
-                record_connection_rejected(
-                    self.role,
-                    Direction::Inbound,
-                    RejectReason::QuicFailed,
-                );
+                record_connection_rejected(self.role, Direction::Inbound, RejectReason::QuicFailed);
                 Error::IrohAccept(format!("quic handshake: {e}"))
             })?;
 
@@ -181,10 +173,7 @@ where
                 connection.close(VarInt::from_u32(2), b"node not in whitelist");
                 #[cfg(feature = "iroh-transport-monitoring")]
                 {
-                    record_admission_denied(
-                        self.role,
-                        AdmissionDenyReason::NotInWhitelist,
-                    );
+                    record_admission_denied(self.role, AdmissionDenyReason::NotInWhitelist);
                     record_connection_rejected(
                         self.role,
                         Direction::Inbound,
@@ -225,11 +214,7 @@ where
             // Step 6: accept the bidi stream the initiator will open.
             let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| {
                 #[cfg(feature = "iroh-transport-monitoring")]
-                record_connection_rejected(
-                    self.role,
-                    Direction::Inbound,
-                    RejectReason::QuicFailed,
-                );
+                record_connection_rejected(self.role, Direction::Inbound, RejectReason::QuicFailed);
                 Error::IrohAccept(format!("accept_bi: {e}"))
             })?;
 
@@ -321,10 +306,7 @@ where
                         connection.close(VarInt::from_u32(2), b"pairing failed");
                         #[cfg(feature = "iroh-transport-monitoring")]
                         {
-                            record_admission_denied(
-                                self.role,
-                                AdmissionDenyReason::NotInWhitelist,
-                            );
+                            record_admission_denied(self.role, AdmissionDenyReason::NotInWhitelist);
                             record_connection_rejected(
                                 self.role,
                                 Direction::Inbound,
@@ -375,12 +357,7 @@ where
             Ok::<_, Error>((node_id, conn))
         };
 
-        let (node_id, conn) = match tokio::time::timeout(
-            self.per_request_timeout,
-            pipeline,
-        )
-        .await
-        {
+        let (node_id, conn) = match tokio::time::timeout(self.per_request_timeout, pipeline).await {
             Ok(res) => res?,
             Err(_) => {
                 #[cfg(feature = "iroh-transport-monitoring")]
@@ -455,10 +432,8 @@ mod tests {
             firmware,
             device_id,
         };
-        let expected_payload =
-            stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode");
-        let any: AnyMessage<'static> =
-            AnyMessage::Common(CommonMessages::SetupConnection(setup));
+        let expected_payload = stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode");
+        let any: AnyMessage<'static> = AnyMessage::Common(CommonMessages::SetupConnection(setup));
         let mt = any.message_type();
         let f: Sv2Frame<AnyMessage<'static>, _> =
             Sv2Frame::from_message(any, mt, 0, false).expect("frame");
@@ -548,7 +523,10 @@ mod tests {
                     .await
                     .expect("accept admitted peer");
             assert_eq!(peer.iroh_node_id, Some(client_node_id));
-            assert!(peer.authority_pubkey.is_none(), "Noise NX is server-only auth");
+            assert!(
+                peer.authority_pubkey.is_none(),
+                "Noise NX is server-only auth"
+            );
             let frame = rx.recv().await.expect("recv");
             tx.send(frame).await.expect("echo");
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -565,11 +543,9 @@ mod tests {
             authority_pubkey: Some(auth_pub),
         };
         let (rx, tx) =
-            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-                &connector, &target,
-            )
-            .await
-            .expect("connect");
+            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await
+                .expect("connect");
 
         let (frame, expected) = build_setup_connection_frame();
         tx.send(frame).await.expect("send");
@@ -613,10 +589,8 @@ mod tests {
         // and no SV2 bytes flowed; what matters for this test is that the
         // accept did not produce a successful (PeerIdentity, ConnPair).)
         let server_task = tokio::spawn(async move {
-            let res = <IrohSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(
-                &listener,
-            )
-            .await;
+            let res =
+                <IrohSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(&listener).await;
             match res {
                 Err(Error::IrohAdmissionDenied) => {}
                 Err(Error::IrohAccept(_)) | Err(Error::IrohRequestTimeout) => {}
@@ -639,14 +613,16 @@ mod tests {
             node_addr: iroh::EndpointAddr::new(server_node_id).with_ip_addr(server_socket),
             authority_pubkey: Some(auth_pub),
         };
-        let res = <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-            &connector, &target,
-        )
-        .await;
+        let res =
+            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await;
         // The dial MUST NOT succeed (listener closed the QUIC connection
         // before SV2 bytes flowed). It can fail in various ways depending
         // on which step lost the race; assert any error variant.
-        assert!(res.is_err(), "expected connect to fail after admission denial");
+        assert!(
+            res.is_err(),
+            "expected connect to fail after admission denial"
+        );
 
         server_task.await.expect("server task");
     }
@@ -700,20 +676,15 @@ mod tests {
             };
 
             let client_handle = async {
-                let (rx, tx) =
-                    <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-                        &connector, &target,
-                    )
-                    .await
-                    .expect("connect");
+                let (rx, tx) = <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
+                    &connector, &target,
+                )
+                .await
+                .expect("connect");
                 let (frame, expected) = build_setup_connection_frame();
                 tx.send(frame).await.expect("send");
                 let mut got = rx.recv().await.expect("recv");
-                assert_eq!(
-                    extract_payload(&mut got),
-                    expected,
-                    "iter {i}: round-trip"
-                );
+                assert_eq!(extract_payload(&mut got), expected, "iter {i}: round-trip");
             };
 
             tokio::join!(server_handle, client_handle);
@@ -751,11 +722,9 @@ mod tests {
         let l1 = listener_arc.clone();
         let server1 = tokio::spawn(async move {
             let (_peer, (rx, tx)) =
-                <IrohSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(
-                    l1.as_ref(),
-                )
-                .await
-                .expect("accept first");
+                <IrohSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(l1.as_ref())
+                    .await
+                    .expect("accept first");
             // Echo loop: keep it alive across the whitelist mutation below.
             for _ in 0..3 {
                 match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
@@ -777,12 +746,12 @@ mod tests {
             node_addr: iroh::EndpointAddr::new(server_node_id).with_ip_addr(server_socket),
             authority_pubkey: Some(auth_pub),
         };
-        let (rx_1, tx_1) =
-            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-                &connector_1, &target_1,
-            )
-            .await
-            .expect("first dial under Open");
+        let (rx_1, tx_1) = <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
+            &connector_1,
+            &target_1,
+        )
+        .await
+        .expect("first dial under Open");
 
         // Round-trip one frame to confirm liveness.
         let (frame, expected) = build_setup_connection_frame();
@@ -795,11 +764,14 @@ mod tests {
         let stranger = ::iroh::SecretKey::generate().public();
         let mut wl = BTreeSet::new();
         wl.insert(stranger);
-        admission.set_policy(crate::network_helpers::iroh::admission::AdmissionPolicy::Whitelist(wl));
+        admission
+            .set_policy(crate::network_helpers::iroh::admission::AdmissionPolicy::Whitelist(wl));
 
         // Existing connection still works.
         let (frame_b, expected_b) = build_setup_connection_frame();
-        tx_1.send(frame_b).await.expect("send after whitelist change");
+        tx_1.send(frame_b)
+            .await
+            .expect("send after whitelist change");
         let mut got_b = rx_1.recv().await.expect("recv after whitelist change");
         assert_eq!(
             extract_payload(&mut got_b),
@@ -812,10 +784,8 @@ mod tests {
         let (client_ep_2, _client_node_id_2) = build_client_endpoint().await;
         let l2 = listener_arc.clone();
         let server2 = tokio::spawn(async move {
-            let res = <IrohSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(
-                l2.as_ref(),
-            )
-            .await;
+            let res =
+                <IrohSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(l2.as_ref()).await;
             match res {
                 Err(Error::IrohAdmissionDenied) => {}
                 Err(Error::IrohAccept(_)) | Err(Error::IrohRequestTimeout) => {}
@@ -835,7 +805,8 @@ mod tests {
             authority_pubkey: Some(auth_pub),
         };
         let res2 = <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-            &connector_2, &target_2,
+            &connector_2,
+            &target_2,
         )
         .await;
         assert!(res2.is_err(), "second dial must fail");

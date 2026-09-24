@@ -19,12 +19,12 @@ use std::net::SocketAddr;
 
 use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
+use std::time::Duration;
 use stratum_core::{
     binary_sv2::{Deserialize, GetSize, Serialize},
     codec_sv2::{HandshakeRole, StandardEitherFrame},
     noise_sv2::{Initiator, Responder},
 };
-use std::time::Duration;
 use tokio::net::TcpStream;
 #[cfg(feature = "iroh-transport")]
 use tracing::{debug, warn};
@@ -198,13 +198,10 @@ impl TcpSv2Connector {
             .map_err(|e| Error::TcpConnectFailed(format!("connect {addr}: {e}")))?;
 
         let initiator = match authority_pubkey {
-            Some(key) => {
-                Initiator::from_raw_k(key.into_bytes()).map_err(|_| Error::InvalidKey)?
-            }
+            Some(key) => Initiator::from_raw_k(key.into_bytes()).map_err(|_| Error::InvalidKey)?,
             None => Initiator::without_pk().map_err(|_| Error::InvalidKey)?,
         };
-        let pair =
-            Connection::new::<M>(stream, HandshakeRole::Initiator(initiator)).await?;
+        let pair = Connection::new::<M>(stream, HandshakeRole::Initiator(initiator)).await?;
         Ok(pair)
     }
 }
@@ -554,13 +551,15 @@ mod tests {
         let bound = listener.local_addr().expect("local_addr");
 
         let server_task = tokio::spawn(async move {
-            let (peer, (rx, tx)) = <TcpSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(
-                &listener,
-            )
-            .await
-            .expect("accept");
+            let (peer, (rx, tx)) =
+                <TcpSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(&listener)
+                    .await
+                    .expect("accept");
             // TCP listener does not learn the peer's authority pubkey.
-            assert!(peer.authority_pubkey.is_none(), "TCP listener peer should be anonymous");
+            assert!(
+                peer.authority_pubkey.is_none(),
+                "TCP listener peer should be anonymous"
+            );
             // Echo: read one frame, send it back.
             let frame = rx.recv().await.expect("recv frame from client");
             tx.send(frame).await.expect("echo frame back");
@@ -573,11 +572,10 @@ mod tests {
             addr: bound,
             authority_pubkey: Some(auth_pub),
         };
-        let (rx, tx) = <TcpSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-            &connector, &target,
-        )
-        .await
-        .expect("connect");
+        let (rx, tx) =
+            <TcpSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await
+                .expect("connect");
 
         let (frame, expected_payload) = build_setup_connection_frame();
         tx.send(frame).await.expect("send frame");
@@ -609,15 +607,13 @@ mod tests {
             authority_pubkey: None,
         };
 
-        let res = <TcpSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-            &connector, &target,
-        )
-        .await;
+        let res =
+            <TcpSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await;
 
         match res {
             Err(Error::WrongTargetForTransport(_)) => {}
             other => panic!("expected WrongTargetForTransport, got {other:?}"),
         }
     }
-
 }

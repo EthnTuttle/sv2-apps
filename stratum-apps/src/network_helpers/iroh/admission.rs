@@ -76,9 +76,7 @@ impl AdmissionHandle {
     /// the given starting set.
     pub fn whitelist(initial: BTreeSet<EndpointId>) -> Self {
         Self {
-            inner: Arc::new(ArcSwap::new(Arc::new(AdmissionPolicy::Whitelist(
-                initial,
-            )))),
+            inner: Arc::new(ArcSwap::new(Arc::new(AdmissionPolicy::Whitelist(initial)))),
             pair_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -87,9 +85,9 @@ impl AdmissionHandle {
     /// with the given starting allowlist (may be empty).
     pub fn pair_then_allowlist(initial: BTreeSet<EndpointId>) -> Self {
         Self {
-            inner: Arc::new(ArcSwap::new(Arc::new(
-                AdmissionPolicy::PairThenAllowlist(initial),
-            ))),
+            inner: Arc::new(ArcSwap::new(Arc::new(AdmissionPolicy::PairThenAllowlist(
+                initial,
+            )))),
             pair_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -115,23 +113,21 @@ impl AdmissionHandle {
     pub fn add(&self, node_id: EndpointId) {
         // rcu retries on concurrent writers; reads inside the closure are
         // cheap clones of the current policy.
-        self.inner.rcu(|current| {
-            match current.as_ref() {
-                AdmissionPolicy::Open => {
-                    let mut set = BTreeSet::new();
-                    set.insert(node_id);
-                    Arc::new(AdmissionPolicy::Whitelist(set))
-                }
-                AdmissionPolicy::Whitelist(s) => {
-                    let mut set = s.clone();
-                    set.insert(node_id);
-                    Arc::new(AdmissionPolicy::Whitelist(set))
-                }
-                AdmissionPolicy::PairThenAllowlist(s) => {
-                    let mut set = s.clone();
-                    set.insert(node_id);
-                    Arc::new(AdmissionPolicy::PairThenAllowlist(set))
-                }
+        self.inner.rcu(|current| match current.as_ref() {
+            AdmissionPolicy::Open => {
+                let mut set = BTreeSet::new();
+                set.insert(node_id);
+                Arc::new(AdmissionPolicy::Whitelist(set))
+            }
+            AdmissionPolicy::Whitelist(s) => {
+                let mut set = s.clone();
+                set.insert(node_id);
+                Arc::new(AdmissionPolicy::Whitelist(set))
+            }
+            AdmissionPolicy::PairThenAllowlist(s) => {
+                let mut set = s.clone();
+                set.insert(node_id);
+                Arc::new(AdmissionPolicy::PairThenAllowlist(set))
             }
         });
     }
@@ -185,7 +181,10 @@ impl AdmissionHandle {
         let mut bytes = [0u8; 32];
         rng.fill(&mut bytes);
         let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-        self.pair_tokens.lock().unwrap().insert(token.clone(), Instant::now());
+        self.pair_tokens
+            .lock()
+            .unwrap()
+            .insert(token.clone(), Instant::now());
         token
     }
 
@@ -278,7 +277,10 @@ mod tests {
         set.insert(allowed);
         let handle = AdmissionHandle::whitelist(set);
 
-        assert!(handle.admits(&allowed), "listed EndpointId must be admitted");
+        assert!(
+            handle.admits(&allowed),
+            "listed EndpointId must be admitted"
+        );
         assert!(
             !handle.admits(&denied),
             "unlisted EndpointId must be rejected"
@@ -340,8 +342,14 @@ mod tests {
 
         handle.set_policy(AdmissionPolicy::Open);
 
-        assert!(handle.admits(&b), "after set_policy(Open), b must be admitted");
-        assert!(handle.admits(&a), "after set_policy(Open), a must be admitted");
+        assert!(
+            handle.admits(&b),
+            "after set_policy(Open), b must be admitted"
+        );
+        assert!(
+            handle.admits(&a),
+            "after set_policy(Open), a must be admitted"
+        );
         assert!(matches!(handle.snapshot(), AdmissionPolicy::Open));
     }
 
@@ -364,7 +372,10 @@ mod tests {
         let handle = AdmissionHandle::pair_then_allowlist(BTreeSet::new());
         let peer = random_node_id();
 
-        assert!(!handle.admits(&peer), "unknown peer must be rejected before pairing");
+        assert!(
+            !handle.admits(&peer),
+            "unknown peer must be rejected before pairing"
+        );
 
         let token = handle.generate_pair_token();
         assert_eq!(token.len(), 64, "token is 32 bytes hex-encoded");

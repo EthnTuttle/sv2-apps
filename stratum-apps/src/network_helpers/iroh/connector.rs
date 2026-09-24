@@ -34,9 +34,7 @@ use stratum_core::{
 };
 
 use crate::network_helpers::{
-    iroh::{
-        connection::IrohConnection, duplex::IrohDuplex, noise_iroh_stream::NoiseIrohStream,
-    },
+    iroh::{connection::IrohConnection, duplex::IrohDuplex, noise_iroh_stream::NoiseIrohStream},
     transport::{ConnPair, Sv2Connector, Sv2Target},
     Error, NOISE_HANDSHAKE_TIMEOUT,
 };
@@ -217,8 +215,7 @@ where
             } => self.dial_iroh(node_addr, *authority_pubkey).await,
 
             Sv2Target::Tcp { .. } => Err(Error::WrongTargetForTransport(
-                "IrohSv2Connector cannot dial Sv2Target::Tcp; use TcpSv2Connector"
-                    .to_string(),
+                "IrohSv2Connector cannot dial Sv2Target::Tcp; use TcpSv2Connector".to_string(),
             )),
         }
     }
@@ -259,9 +256,7 @@ mod tests {
         parsers_sv2::{AnyMessage, CommonMessages, IsSv2Message},
     };
 
-    use crate::network_helpers::iroh::{
-        admission::AdmissionHandle, listener::IrohSv2Listener,
-    };
+    use crate::network_helpers::iroh::{admission::AdmissionHandle, listener::IrohSv2Listener};
 
     const TEST_PUB_KEY: &str = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
     const TEST_PRV_KEY: &str = "mkDLTBBRxdBv998612qipDYoTK3YUrqLe8uWw7gu3iXbSrn2n";
@@ -290,10 +285,8 @@ mod tests {
             firmware,
             device_id,
         };
-        let expected_payload =
-            stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode");
-        let any: AnyMessage<'static> =
-            AnyMessage::Common(CommonMessages::SetupConnection(setup));
+        let expected_payload = stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode");
+        let any: AnyMessage<'static> = AnyMessage::Common(CommonMessages::SetupConnection(setup));
         let mt = any.message_type();
         let f: Sv2Frame<AnyMessage<'static>, _> =
             Sv2Frame::from_message(any, mt, 0, false).expect("frame");
@@ -355,9 +348,7 @@ mod tests {
     /// Convenience: spawn an [`IrohSv2Listener`] over `server_ep` and a task
     /// that accepts one connection and echoes one frame. Returns the join
     /// handle.
-    fn spawn_echo_listener(
-        listener: IrohSv2Listener,
-    ) -> tokio::task::JoinHandle<()> {
+    fn spawn_echo_listener(listener: IrohSv2Listener) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let (_peer, (rx, tx)) =
                 <IrohSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(&listener)
@@ -401,11 +392,9 @@ mod tests {
             authority_pubkey: Some(auth_pub),
         };
         let (rx, tx) =
-            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-                &connector, &target,
-            )
-            .await
-            .expect("connector connect");
+            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await
+                .expect("connector connect");
 
         let (frame, expected) = build_setup_connection_frame();
         tx.send(frame).await.expect("send frame");
@@ -432,10 +421,9 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
             authority_pubkey: None,
         };
-        let res = <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-            &connector, &target,
-        )
-        .await;
+        let res =
+            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await;
         match res {
             Err(Error::WrongTargetForTransport(_)) => {}
             other => panic!("expected WrongTargetForTransport, got {other:?}"),
@@ -473,12 +461,8 @@ mod tests {
         );
 
         let client_ep = build_client_endpoint().await;
-        let connector = IrohSv2Connector::new(
-            client_ep,
-            overrides,
-            SV2_POOL_ALPN,
-            Duration::from_secs(10),
-        );
+        let connector =
+            IrohSv2Connector::new(client_ep, overrides, SV2_POOL_ALPN, Duration::from_secs(10));
 
         let target = Sv2Target::Iroh {
             node_addr: iroh::EndpointAddr::new(server_node_id).with_ip_addr(wrong_socket),
@@ -486,11 +470,9 @@ mod tests {
         };
 
         let (rx, tx) =
-            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-                &connector, &target,
-            )
-            .await
-            .expect("connect via override");
+            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await
+                .expect("connect via override");
 
         let (frame, expected) = build_setup_connection_frame();
         tx.send(frame).await.expect("send");
@@ -529,9 +511,7 @@ mod tests {
                 iroh::endpoint::RecvStream,
             )> = Vec::new();
             for _ in 0..5 {
-                match tokio::time::timeout(Duration::from_secs(5), server_ep.accept())
-                    .await
-                {
+                match tokio::time::timeout(Duration::from_secs(5), server_ep.accept()).await {
                     Ok(Some(incoming)) => match incoming.await {
                         Ok(connection) => {
                             if let Ok((send, recv)) = connection.accept_bi().await {
@@ -562,17 +542,14 @@ mod tests {
         };
 
         let started = std::time::Instant::now();
-        let res = <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(
-            &connector, &target,
-        )
-        .await;
+        let res =
+            <IrohSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
+                .await;
         let elapsed = started.elapsed();
 
         match res {
             Err(Error::IrohRequestTimeout) | Err(Error::HandshakeTimeout) => {}
-            other => panic!(
-                "expected IrohRequestTimeout/HandshakeTimeout, got {other:?}"
-            ),
+            other => panic!("expected IrohRequestTimeout/HandshakeTimeout, got {other:?}"),
         }
         // Allow generous slack for CI variability — we only assert the
         // request didn't hang for many seconds.

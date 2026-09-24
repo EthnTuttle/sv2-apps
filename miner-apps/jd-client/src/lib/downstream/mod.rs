@@ -202,6 +202,26 @@ impl Downstream {
             ehash_sender,
         };
 
+        Self::from_io(
+            downstream_io,
+            downstream_id,
+            channel_id_factory,
+            group_channel,
+            supported_extensions,
+            required_extensions,
+            downstream_cancellation_token,
+        )
+    }
+
+    fn from_io(
+        downstream_io: DownstreamIo,
+        downstream_id: DownstreamId,
+        channel_id_factory: AtomicU32,
+        group_channel: GroupChannel,
+        supported_extensions: Vec<u16>,
+        required_extensions: Vec<u16>,
+        downstream_cancellation_token: CancellationToken,
+    ) -> Self {
         Downstream {
             downstream_io,
             #[cfg(feature = "monitoring")]
@@ -223,19 +243,20 @@ impl Downstream {
     ///
     /// Used by the iroh downstream listener path where the Noise handshake is
     /// already completed inside the QUIC bidi stream and the result is a
-    /// `ConnPair<Message>` (receiver + sender of `StandardEitherFrame`).
+    /// [`ConnPair`](stratum_apps::network_helpers::transport::ConnPair).
     ///
-    /// The I/O bridge tasks convert between `StandardEitherFrame<Message>` (the
-    /// transport layer) and `Sv2Frame` (the downstream message loop).
+    /// Bridge tasks forward frames between the transport channels and the
+    /// downstream message loop, closing both sides when this downstream is
+    /// cancelled or a fallback is signalled.
     #[cfg(feature = "iroh-transport")]
     #[allow(clippy::too_many_arguments)]
     pub fn new_from_conn_pair(
         downstream_id: DownstreamId,
         channel_id_factory: AtomicU32,
-        group_channel: GroupChannel<'static, DefaultJobStore<ExtendedJob<'static>>>,
-        channel_manager_sender: Sender<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
+        group_channel: GroupChannel,
+        channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
         channel_manager_receiver: Receiver<DownstreamMessage>,
-        conn_pair: stratum_apps::network_helpers::transport::ConnPair<Message>,
+        conn_pair: stratum_apps::network_helpers::transport::ConnPair,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
         task_manager: Arc<TaskManager>,
@@ -243,16 +264,15 @@ impl Downstream {
         required_extensions: Vec<u16>,
         ehash_sender: Option<Sender<RegisterChannelPubkeyData>>,
     ) -> Self {
-        use stratum_apps::stratum_core::codec_sv2::StandardEitherFrame;
         use tracing::trace;
 
         let (transport_rx, transport_tx) = conn_pair;
-        let (inbound_tx, inbound_rx) = unbounded::<Sv2Frame>();
-        let (outbound_tx, outbound_rx) = unbounded::<Sv2Frame>();
+        let (inbound_tx, inbound_rx) = unbounded::<InboundFrame>();
+        let (outbound_tx, outbound_rx) = unbounded::<OutboundFrame>();
 
         let downstream_cancellation_token = cancellation_token.child_token();
 
-        // Reader bridge: transport_rx (StandardEitherFrame) -> inbound_tx (Sv2Frame)
+        // Reader bridge: transport_rx -> inbound_tx
         {
             let cancellation_token = downstream_cancellation_token.clone();
             let fallback_token = fallback_coordinator.token();
@@ -272,14 +292,10 @@ impl Downstream {
                         }
                         res = transport_rx.recv() => {
                             match res {
-                                Ok(StandardEitherFrame::Sv2(sv2_frame)) => {
-                                    if inbound_tx.send(sv2_frame).await.is_err() {
+                                Ok(frame) => {
+                                    if inbound_tx.send(frame).await.is_err() {
                                         break;
                                     }
-                                }
-                                Ok(StandardEitherFrame::HandShake(_)) => {
-                                    warn!("iroh downstream reader: unexpected handshake frame");
-                                    break;
                                 }
                                 Err(_) => {
                                     debug!("iroh downstream reader: transport closed");
@@ -294,7 +310,7 @@ impl Downstream {
             });
         }
 
-        // Writer bridge: outbound_rx (Sv2Frame) -> transport_tx (StandardEitherFrame)
+        // Writer bridge: outbound_rx -> transport_tx
         {
             let cancellation_token = downstream_cancellation_token.clone();
             let fallback_token = fallback_coordinator.token();
@@ -314,9 +330,7 @@ impl Downstream {
                         res = outbound_rx.recv() => {
                             match res {
                                 Ok(frame) => {
-                                    let either: StandardEitherFrame<Message> =
-                                        StandardEitherFrame::Sv2(frame);
-                                    if transport_tx.send(either).await.is_err() {
+                                    if transport_tx.send(frame).await.is_err() {
                                         break;
                                     }
                                 }
@@ -342,23 +356,15 @@ impl Downstream {
             ehash_sender,
         };
 
-        let downstream_data = Arc::new(Mutex::new(DownstreamData {
-            require_std_job: false,
-            extended_channels: HashMap::new(),
-            standard_channels: HashMap::new(),
-            group_channel,
+        Self::from_io(
+            downstream_io,
+            downstream_id,
             channel_id_factory,
-            negotiated_extensions: vec![],
+            group_channel,
             supported_extensions,
             required_extensions,
-        }));
-
-        Downstream {
-            downstream_io,
-            downstream_data,
-            downstream_id,
             downstream_cancellation_token,
-        }
+        )
     }
 
     /// Starts the downstream loop.
@@ -479,7 +485,10 @@ impl Downstream {
         {
             Ok(msg) => msg,
             Err(e) => {
-                warn!(?e, "Channel manager receiver closed - disconnecting downstream");
+                warn!(
+                    ?e,
+                    "Channel manager receiver closed - disconnecting downstream"
+                );
                 return Err(JDCError::disconnect(
                     JDCErrorKind::ChannelErrorReceiver(e),
                     self.downstream_id,
@@ -606,16 +615,13 @@ impl Downstream {
                     };
 
                     if let Some(ref ehash_sender) = self.downstream_io.ehash_sender {
-                        ehash_sender
-                            .send(data)
-                            .await
-                            .map_err(|e| {
-                                error!(
-                                    ?e,
-                                    "Failed to send RegisterChannelPubkey to channel manager"
-                                );
-                                JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
-                            })?;
+                        ehash_sender.send(data).await.map_err(|e| {
+                            error!(
+                                ?e,
+                                "Failed to send RegisterChannelPubkey to channel manager"
+                            );
+                            JDCError::shutdown(JDCErrorKind::ChannelErrorSender)
+                        })?;
                     } else {
                         warn!(
                             downstream_id = self.downstream_id,

@@ -358,7 +358,10 @@ impl Sv1Server {
             {
                 Some(id) => id,
                 None => {
-                    warn!("send_to_channel: no downstream for channel_id={}, msg dropped", channel_id);
+                    warn!(
+                        "send_to_channel: no downstream for channel_id={}, msg dropped",
+                        channel_id
+                    );
                     return;
                 }
             };
@@ -477,10 +480,7 @@ impl Sv1Server {
 
     /// Wires the side-channel used to emit per-miner `RegisterChannelPubkey`
     /// messages to upstream once `mining.authorize` supplies the miner's hpub.
-    pub fn set_register_pubkey_sender(
-        &self,
-        sender: Sender<(ChannelId, ehash_core::EhashPubkey)>,
-    ) {
+    pub fn set_register_pubkey_sender(&self, sender: Sender<(ChannelId, ehash_core::EhashPubkey)>) {
         let _ = self.register_pubkey_sender.set(sender);
     }
 
@@ -1077,24 +1077,25 @@ impl Sv1Server {
             // A late joiner starts from the current shared work, including any rolled
             // nTime. Its bootstrap initializes only that miner's view, without mutating
             // the aggregate history or restarting the shared keepalive interval.
-            if self.mode.is_aggregated() && m.channel_id != AGGREGATED_CHANNEL_ID {
-                if let Some(current) = self.get_last_job(AGGREGATED_CHANNEL_ID) {
-                    let mut current = current.notify;
-                    let original_job_id = Self::extract_original_job_id(&current.job_id)
-                        .unwrap_or_else(|| current.job_id.clone());
-                    if original_job_id != m.job_id.to_string() {
-                        warn!(
-                            channel_id = m.channel_id,
-                            job_id = m.job_id,
-                            active_job_id = %current.job_id,
-                            "Ignoring bootstrap that does not match the shared active job"
-                        );
-                        return Ok(());
-                    }
-                    current.clean_jobs = true;
-                    self.send_to_channel(m.channel_id, current.into()).await;
+            if self.mode.is_aggregated()
+                && m.channel_id != AGGREGATED_CHANNEL_ID
+                && let Some(current) = self.get_last_job(AGGREGATED_CHANNEL_ID)
+            {
+                let mut current = current.notify;
+                let original_job_id = Self::extract_original_job_id(&current.job_id)
+                    .unwrap_or_else(|| current.job_id.clone());
+                if original_job_id != m.job_id.to_string() {
+                    warn!(
+                        channel_id = m.channel_id,
+                        job_id = m.job_id,
+                        active_job_id = %current.job_id,
+                        "Ignoring bootstrap that does not match the shared active job"
+                    );
                     return Ok(());
                 }
+                current.clean_jobs = true;
+                self.send_to_channel(m.channel_id, current.into()).await;
+                return Ok(());
             }
 
             // Real upstream jobs and generated keepalives share one history. Serialize
@@ -1165,11 +1166,14 @@ impl Sv1Server {
         let Some(sender) = self.register_pubkey_sender.get() else {
             return;
         };
-        let Some(Ok((channel_id, worker_name))) = self.downstreams.with(&downstream_id, |downstream| {
-            downstream
-                .downstream_data
-                .with(|d| (d.channel_id, d.sv1_username.clone()))
-        }) else {
+        let Some(Some((channel_id, worker_name))) =
+            self.downstreams.with(&downstream_id, |downstream| {
+                downstream
+                    .downstream_data
+                    .with(|d| (d.channel_id, d.sv1_username.clone()))
+                    .ok()
+            })
+        else {
             debug!(
                 "RegisterChannelPubkey skipped: downstream {} no longer present",
                 downstream_id

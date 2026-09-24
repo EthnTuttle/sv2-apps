@@ -17,13 +17,26 @@ use std::time::Duration;
 
 use crate::network_helpers::Error;
 use stratum_core::{
-    binary_sv2::{Deserialize, GetSize, Serialize},
-    codec_sv2::{HandshakeRole, NoiseEncoder, StandardEitherFrame, StandardNoiseDecoder, State},
-    framing_sv2::framing::HandShakeFrame,
-    noise_sv2::{ELLSWIFT_ENCODING_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE},
+    codec_sv2::{
+        Decoded, Decrypted, EncodableFrame, Handshake, HandshakeMessage, NoiseDecoder,
+        NoiseEncoder, SerializedFrame, Transport, TransportDecryptState, TransportEncryptState,
+        state::{ExpectsHandshakeMessage, InitiatorSent},
+    },
+    noise_sv2::{
+        AeadError, ELLSWIFT_ENCODING_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE, Initiator,
+        Responder,
+    },
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tracing::{debug, error};
+use tracing::debug;
+
+/// Which side of the Noise NX handshake a [`NoiseGenericStream`] plays.
+pub enum HandshakeRole {
+    /// The dialing side, which verifies the responder's certificate.
+    Initiator(Box<Initiator>),
+    /// The accepting side, which presents a certificate signed by its authority key.
+    Responder(Box<Responder>),
+}
 
 /// A Noise-secured duplex stream that wraps any `AsyncRead + AsyncWrite + Unpin + Send`
 /// transport and provides secure read/write capabilities using the Noise protocol.
@@ -34,161 +47,151 @@ use tracing::{debug, error};
 /// **Note:** This struct is **not cancellation-safe**. If `read_frame()` or
 /// `write_frame()` is canceled mid-way, internal state may be left in an
 /// inconsistent state, which can lead to protocol errors or dropped frames.
-pub struct NoiseGenericStream<S, Message>
+pub struct NoiseGenericStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
 {
-    reader: NoiseGenericReadHalf<S, Message>,
-    writer: NoiseGenericWriteHalf<S, Message>,
+    reader: NoiseGenericReadHalf<S>,
+    writer: NoiseGenericWriteHalf<S>,
 }
 
 /// The reading half of a [`NoiseGenericStream`].
-pub struct NoiseGenericReadHalf<S, Message>
+pub struct NoiseGenericReadHalf<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
 {
     reader: ReadHalf<S>,
-    decoder: StandardNoiseDecoder<Message>,
-    state: State,
+    decoder: NoiseDecoder,
+    state: Option<TransportDecryptState>,
     current_frame_buf: Vec<u8>,
     bytes_read: usize,
 }
 
 /// The writing half of a [`NoiseGenericStream`].
-pub struct NoiseGenericWriteHalf<S, Message>
+pub struct NoiseGenericWriteHalf<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
 {
     writer: WriteHalf<S>,
-    encoder: NoiseEncoder<Message>,
-    state: State,
+    encoder: NoiseEncoder,
+    state: TransportEncryptState,
 }
 
-impl<S, Message> NoiseGenericStream<S, Message>
+impl<S> NoiseGenericStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
 {
     /// Constructs a new `NoiseGenericStream` over the given transport,
     /// performing the Noise handshake in the given `role`.
     ///
     /// `timeout` applies to each individual handshake read.
     pub async fn new(stream: S, role: HandshakeRole, timeout: Duration) -> Result<Self, Error> {
-        let (mut reader, mut writer) = tokio::io::split(stream);
-
-        let mut decoder = StandardNoiseDecoder::<Message>::new();
-        let mut encoder = NoiseEncoder::<Message>::new();
-        let mut state = State::initialized(role.clone());
-
         match role {
-            HandshakeRole::Initiator(_) => {
-                let mut responder_state = State::not_initialized(&role);
-                let first_msg = state.step_0()?;
-                send_message(&mut writer, first_msg.into(), &mut state, &mut encoder).await?;
-                debug!("First handshake message sent");
+            HandshakeRole::Initiator(initiator) => Self::connect(stream, initiator, timeout).await,
+            HandshakeRole::Responder(responder) => Self::accept(stream, responder, timeout).await,
+        }
+    }
 
-                loop {
-                    match receive_message(&mut reader, &mut responder_state, &mut decoder, timeout)
-                        .await
-                    {
-                        Ok(second_msg) => {
-                            debug!("Second handshake message received");
-                            let handshake_frame: HandShakeFrame = second_msg
-                                .try_into()
-                                .map_err(|_| Error::HandshakeRemoteInvalidMessage)?;
-                            let payload: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE] =
-                                handshake_frame
-                                    .get_payload_when_handshaking()
-                                    .try_into()
-                                    .map_err(|_| Error::HandshakeRemoteInvalidMessage)?;
-                            let transport_state = state.step_2(payload)?;
-                            state = transport_state;
-                            break;
-                        }
-                        Err(Error::CodecError(stratum_core::codec_sv2::Error::MissingBytes(_))) => {
-                            debug!("Waiting for more bytes during handshake");
-                        }
-                        Err(e) => {
-                            error!("Handshake failed with upstream: {:?}", e);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            HandshakeRole::Responder(_) => {
-                let mut initiator_state = State::not_initialized(&role);
+    /// Runs the handshake as the Noise initiator over `stream`.
+    pub async fn connect(
+        stream: S,
+        initiator: Box<Initiator>,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut decoder = NoiseDecoder::new();
+        let mut encoder = NoiseEncoder::new();
+        let handshake = Handshake::initiator(initiator);
 
-                loop {
-                    match receive_message(&mut reader, &mut initiator_state, &mut decoder, timeout)
-                        .await
-                    {
-                        Ok(first_msg) => {
-                            debug!("First handshake message received");
-                            let handshake_frame: HandShakeFrame = first_msg
-                                .try_into()
-                                .map_err(|_| Error::HandshakeRemoteInvalidMessage)?;
-                            let payload: [u8; ELLSWIFT_ENCODING_SIZE] = handshake_frame
-                                .get_payload_when_handshaking()
-                                .try_into()
-                                .map_err(|_| Error::HandshakeRemoteInvalidMessage)?;
-                            let (second_msg, transport_state) = state.step_1(payload)?;
-                            send_message(&mut writer, second_msg.into(), &mut state, &mut encoder)
-                                .await?;
-                            debug!("Second handshake message sent");
-                            state = transport_state;
-                            break;
-                        }
-                        Err(Error::CodecError(stratum_core::codec_sv2::Error::MissingBytes(_))) => {
-                            debug!("Waiting for more bytes during handshake");
-                        }
-                        Err(e) => {
-                            error!("Handshake failed with downstream: {:?}", e);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        };
-        Ok(Self {
+        let (first_msg, handshake) = handshake.step_0()?;
+        send_handshake_frame(&mut writer, first_msg, &mut encoder).await?;
+        debug!("First handshake message sent");
+
+        let second_msg =
+            receive_handshake_frame::<_, InitiatorSent>(&mut reader, &mut decoder, timeout).await?;
+        debug!("Second handshake message received");
+        let payload: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE] = second_msg
+            .payload()
+            .try_into()
+            .map_err(|_| Error::HandshakeRemoteInvalidMessage)?;
+
+        Ok(Self::from_transport(
+            reader,
+            writer,
+            decoder,
+            encoder,
+            handshake.step_2(payload)?,
+        ))
+    }
+
+    /// Runs the handshake as the Noise responder over `stream`.
+    pub async fn accept(
+        stream: S,
+        responder: Box<Responder>,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut decoder = NoiseDecoder::new();
+        let mut encoder = NoiseEncoder::new();
+        let handshake = Handshake::responder(responder);
+
+        let first_msg =
+            receive_handshake_frame::<_, Responder>(&mut reader, &mut decoder, timeout).await?;
+        debug!("First handshake message received");
+        let payload: [u8; ELLSWIFT_ENCODING_SIZE] = first_msg
+            .payload()
+            .try_into()
+            .map_err(|_| Error::HandshakeRemoteInvalidMessage)?;
+
+        let (second_msg, transport) = handshake.step_1(payload)?;
+        send_handshake_frame(&mut writer, second_msg, &mut encoder).await?;
+        debug!("Second handshake message sent");
+
+        Ok(Self::from_transport(
+            reader, writer, decoder, encoder, transport,
+        ))
+    }
+
+    fn from_transport(
+        reader: ReadHalf<S>,
+        writer: WriteHalf<S>,
+        decoder: NoiseDecoder,
+        encoder: NoiseEncoder,
+        transport: Transport,
+    ) -> Self {
+        let (encrypt_state, decrypt_state) = transport.split();
+
+        Self {
             reader: NoiseGenericReadHalf {
                 reader,
                 decoder,
-                state: state.clone(),
+                state: Some(decrypt_state),
                 current_frame_buf: vec![],
                 bytes_read: 0,
             },
             writer: NoiseGenericWriteHalf {
                 writer,
                 encoder,
-                state,
+                state: encrypt_state,
             },
-        })
+        }
     }
 
     /// Consumes the stream and returns its reader and writer halves.
-    pub fn into_split(
-        self,
-    ) -> (
-        NoiseGenericReadHalf<S, Message>,
-        NoiseGenericWriteHalf<S, Message>,
-    ) {
+    pub fn into_split(self) -> (NoiseGenericReadHalf<S>, NoiseGenericWriteHalf<S>) {
         (self.reader, self.writer)
     }
 }
 
-impl<S, Message> NoiseGenericWriteHalf<S, Message>
+impl<S> NoiseGenericWriteHalf<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
 {
-    /// Encrypts and writes a full message frame to the transport.
+    /// Encrypts and writes a full frame to the transport.
     ///
     /// Not cancellation-safe.
-    pub async fn write_frame(&mut self, frame: StandardEitherFrame<Message>) -> Result<(), Error> {
-        let buf = self.encoder.encode(frame, &mut self.state)?;
+    pub async fn write_frame<F: EncodableFrame>(&mut self, frame: F) -> Result<(), Error> {
+        let buf = self.encoder.encode_transport(frame, &mut self.state)?;
         self.writer
             .write_all(buf.as_ref())
             .await
@@ -205,15 +208,14 @@ where
     }
 }
 
-impl<S, Message> NoiseGenericReadHalf<S, Message>
+impl<S> NoiseGenericReadHalf<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
 {
     /// Reads and decodes a complete frame from the transport.
     ///
     /// Not cancellation-safe.
-    pub async fn read_frame(&mut self) -> Result<StandardEitherFrame<Message>, Error> {
+    pub async fn read_frame(&mut self) -> Result<SerializedFrame, Error> {
         loop {
             let expected = self.decoder.writable_len();
 
@@ -242,29 +244,33 @@ where
 
             self.bytes_read = 0;
 
-            match self.decoder.next_frame(&mut self.state) {
-                Ok(frame) => return Ok(frame),
-                Err(stratum_core::codec_sv2::Error::MissingBytes(_)) => {
-                    tokio::task::yield_now().await;
-                    continue;
+            let state = self
+                .state
+                .take()
+                .ok_or(stratum_core::codec_sv2::Error::AeadError(AeadError))?;
+            match self.decoder.next_transport_frame(state)? {
+                Decrypted::Frame(frame, state) => {
+                    self.state = Some(state);
+                    return Ok(frame);
                 }
-                Err(e) => return Err(Error::CodecError(e)),
+                Decrypted::Incomplete(_, state) => {
+                    self.state = Some(state);
+                    tokio::task::yield_now().await;
+                }
             }
         }
     }
 }
 
-async fn send_message<W, Message>(
+async fn send_handshake_frame<W>(
     writer: &mut W,
-    msg: StandardEitherFrame<Message>,
-    state: &mut State,
-    encoder: &mut NoiseEncoder<Message>,
+    frame: HandshakeMessage,
+    encoder: &mut NoiseEncoder,
 ) -> Result<(), Error>
 where
     W: AsyncWrite + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
 {
-    let buffer = encoder.encode(msg, state)?;
+    let buffer = encoder.encode_handshake(frame);
     writer
         .write_all(buffer.as_ref())
         .await
@@ -272,37 +278,80 @@ where
     Ok(())
 }
 
-async fn receive_message<R, Message>(
+async fn receive_handshake_frame<R, E>(
     reader: &mut R,
-    state: &mut State,
-    decoder: &mut StandardNoiseDecoder<Message>,
+    decoder: &mut NoiseDecoder,
     timeout: Duration,
-) -> Result<StandardEitherFrame<Message>, Error>
+) -> Result<HandshakeMessage, Error>
 where
     R: AsyncRead + Unpin + Send,
-    Message: Serialize + Deserialize<'static> + GetSize + Send + 'static,
+    E: ExpectsHandshakeMessage,
 {
-    let mut buffer = vec![0u8; decoder.writable_len()];
-    tokio::time::timeout(timeout, reader.read_exact(&mut buffer))
-        .await
-        .map_err(|_| Error::HandshakeTimeout)?
-        .map_err(|_| Error::SocketClosed)?;
-    decoder.writable().copy_from_slice(&buffer);
-    decoder.next_frame(state).map_err(Error::CodecError)
+    loop {
+        let mut buffer = vec![0u8; decoder.writable_len()];
+        tokio::time::timeout(timeout, reader.read_exact(&mut buffer))
+            .await
+            .map_err(|_| Error::HandshakeTimeout)?
+            .map_err(|_| Error::SocketClosed)?;
+        decoder.writable().copy_from_slice(&buffer);
+
+        match decoder.next_handshake_frame::<E>() {
+            Ok(Decoded::Frame(frame)) => return Ok(frame),
+            Ok(Decoded::Incomplete(_)) => {
+                debug!("Waiting for more bytes during handshake");
+            }
+            Err(e) => return Err(Error::CodecError(e)),
+        }
+    }
+}
+
+/// Fixtures shared by the transport tests in this crate.
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use crate::utils::types::OutboundFrame;
+    use stratum_core::{
+        codec_sv2::SerializedFrame,
+        common_messages_sv2::{Protocol, SetupConnectionOwned},
+        parsers_sv2::{AnyMessageOwned, CommonMessagesOwned},
+    };
+
+    /// Builds a `SetupConnection` frame, returning both the frame to hand to a
+    /// writer and the SV2-serialized payload bytes the reading side must see
+    /// after Noise decryption.
+    pub(crate) fn setup_connection_frame() -> (OutboundFrame, Vec<u8>) {
+        let setup = SetupConnectionOwned {
+            protocol: Protocol::MiningProtocol,
+            min_version: 2,
+            max_version: 2,
+            flags: 0,
+            endpoint_host: "0.0.0.0".try_into().unwrap(),
+            endpoint_port: 0,
+            vendor: "test".try_into().unwrap(),
+            hardware_version: "test".try_into().unwrap(),
+            firmware: "test".try_into().unwrap(),
+            device_id: "test".try_into().unwrap(),
+        };
+        let expected_payload =
+            stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode SetupConnection");
+        let frame = OutboundFrame::from_message(AnyMessageOwned::Common(
+            CommonMessagesOwned::SetupConnection(setup),
+        ))
+        .expect("Failed to create SetupConnection frame");
+        (frame, expected_payload)
+    }
+
+    /// Returns the serialized payload (header stripped) of a received frame.
+    pub(crate) fn payload_of(frame: &mut SerializedFrame) -> Vec<u8> {
+        frame.payload().to_vec()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_fixtures::{payload_of, setup_connection_frame};
     use super::*;
     use crate::key_utils::{Secp256k1PublicKey, Secp256k1SecretKey};
-    use stratum_core::{
-        binary_sv2::{Str0255, B0255},
-        codec_sv2::{HandshakeRole, StandardEitherFrame},
-        common_messages_sv2::{Protocol, SetupConnection},
-        framing_sv2::framing::Sv2Frame,
-        noise_sv2::{Initiator, Responder},
-        parsers_sv2::{AnyMessage, CommonMessages},
-    };
+    use stratum_core::noise_sv2::{Initiator, Responder};
 
     /// Authority keypair used by the existing integration-tests fixtures
     /// (matches `integration-tests/lib/utils.rs`).
@@ -329,63 +378,9 @@ mod tests {
         Initiator::from_raw_k(pub_key).unwrap()
     }
 
-    /// Build a `SetupConnection` test message and return both:
-    /// - a [`StandardEitherFrame`] suitable to hand to `write_frame`, and
-    /// - the SV2-serialized payload bytes that we expect to see on the
-    ///   receiving end after Noise decryption + frame decoding.
-    fn build_setup_connection_frame() -> (StandardEitherFrame<AnyMessage<'static>>, Vec<u8>) {
-        use stratum_core::parsers_sv2::IsSv2Message;
-
-        let endpoint_host: B0255 = "0.0.0.0".to_string().into_bytes().try_into().unwrap();
-        let vendor: Str0255 = "test".to_string().try_into().unwrap();
-        let hardware_version: Str0255 = "test".to_string().try_into().unwrap();
-        let firmware: Str0255 = "test".to_string().try_into().unwrap();
-        let device_id: Str0255 = "test".to_string().try_into().unwrap();
-
-        let setup = SetupConnection {
-            protocol: Protocol::MiningProtocol,
-            min_version: 2,
-            max_version: 2,
-            flags: 0,
-            endpoint_host,
-            endpoint_port: 0,
-            vendor,
-            hardware_version,
-            firmware,
-            device_id,
-        };
-        // Serialize the message ourselves so we have a stable byte vector to
-        // compare against after the round-trip. `binary_sv2::to_bytes` produces
-        // exactly the wire payload that the decoder will hand back to us.
-        let expected_payload =
-            stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode SetupConnection");
-
-        let any: AnyMessage<'static> = AnyMessage::Common(CommonMessages::SetupConnection(setup));
-        let message_type = any.message_type();
-        let sv2_frame: Sv2Frame<AnyMessage<'static>, _> =
-            Sv2Frame::from_message(any, message_type, 0, false)
-                .expect("Failed to create SetupConnection frame");
-        let either: StandardEitherFrame<AnyMessage<'static>> = StandardEitherFrame::Sv2(sv2_frame);
-        (either, expected_payload)
-    }
-
-    /// Extract the serialized payload bytes from a received frame.
-    ///
-    /// The decoder hands us a frame whose `serialized` field is populated
-    /// with the wire bytes, so `payload()` returns a borrow of the on-wire
-    /// payload (header is stripped).
-    fn extract_payload(frame: &mut StandardEitherFrame<AnyMessage<'static>>) -> Vec<u8> {
-        match frame {
-            StandardEitherFrame::Sv2(f) => f.payload().to_vec(),
-            StandardEitherFrame::HandShake(_) => {
-                panic!("post-handshake frame should always be Sv2, got HandShake")
-            }
-        }
-    }
-
     /// Spike test: SV2 Noise NX handshake over an in-memory duplex pair.
     ///
-    /// This validates that `NoiseGenericStream<S, M>` works for any
+    /// This validates that `NoiseGenericStream<S>` works for any
     /// `AsyncRead + AsyncWrite + Unpin + Send` `S` (here
     /// `tokio::io::DuplexStream`), proving the abstraction can be reused for
     /// the iroh transport without modifying `noise_stream.rs`.
@@ -396,7 +391,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(64 * 1024);
 
         let initiator_task = tokio::spawn(async move {
-            NoiseGenericStream::<_, AnyMessage<'static>>::new(
+            NoiseGenericStream::new(
                 a,
                 HandshakeRole::Initiator(build_initiator()),
                 Duration::from_secs(10),
@@ -404,7 +399,7 @@ mod tests {
             .await
         });
 
-        let responder_stream = NoiseGenericStream::<_, AnyMessage<'static>>::new(
+        let responder_stream = NoiseGenericStream::new(
             b,
             HandshakeRole::Responder(build_responder()),
             Duration::from_secs(10),
@@ -420,7 +415,7 @@ mod tests {
         let (_, mut initiator_writer) = initiator_stream.into_split();
         let (mut responder_reader, _) = responder_stream.into_split();
 
-        let (frame, expected_payload) = build_setup_connection_frame();
+        let (frame, expected_payload) = setup_connection_frame();
 
         initiator_writer
             .write_frame(frame)
@@ -428,7 +423,7 @@ mod tests {
             .expect("write frame");
 
         let mut received = responder_reader.read_frame().await.expect("read frame");
-        let decoded_payload = extract_payload(&mut received);
+        let decoded_payload = payload_of(&mut received);
 
         assert_eq!(
             decoded_payload, expected_payload,
@@ -447,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn iroh_endpoint_pair_roundtrip() {
         use crate::network_helpers::iroh::{alpn::SV2_POOL_ALPN, duplex::IrohDuplex};
-        use ::iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode, SecretKey};
+        use ::iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey, endpoint::presets};
         use std::net::{Ipv4Addr, SocketAddrV4};
 
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
@@ -492,7 +487,7 @@ mod tests {
             let connection = incoming.await.expect("accept handshake");
             let (send, recv) = connection.accept_bi().await.expect("accept_bi");
             let duplex = IrohDuplex { send, recv };
-            let stream = NoiseGenericStream::<IrohDuplex, AnyMessage<'static>>::new(
+            let stream = NoiseGenericStream::<IrohDuplex>::new(
                 duplex,
                 HandshakeRole::Responder(build_responder()),
                 Duration::from_secs(10),
@@ -501,7 +496,7 @@ mod tests {
             .expect("responder noise handshake");
             let (mut reader, _writer) = stream.into_split();
             let mut frame = reader.read_frame().await.expect("read frame on server");
-            let payload = extract_payload(&mut frame);
+            let payload = payload_of(&mut frame);
             // Keep the connection alive briefly so the client's writes flush.
             tokio::time::sleep(Duration::from_millis(50)).await;
             payload
@@ -515,7 +510,7 @@ mod tests {
             .expect("client connect");
         let (send, recv) = connection.open_bi().await.expect("open_bi");
         let duplex = IrohDuplex { send, recv };
-        let stream = NoiseGenericStream::<IrohDuplex, AnyMessage<'static>>::new(
+        let stream = NoiseGenericStream::<IrohDuplex>::new(
             duplex,
             HandshakeRole::Initiator(build_initiator()),
             Duration::from_secs(10),
@@ -524,7 +519,7 @@ mod tests {
         .expect("initiator noise handshake");
         let (_reader, mut writer) = stream.into_split();
 
-        let (frame, expected_payload) = build_setup_connection_frame();
+        let (frame, expected_payload) = setup_connection_frame();
 
         writer.write_frame(frame).await.expect("write frame");
 

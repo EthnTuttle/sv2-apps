@@ -37,8 +37,7 @@ use tracing::{debug, error, info, warn};
 /// Type-erased outbound dialer used by `Upstream::new`. Built once at
 /// translator startup (TCP-only, or TCP+iroh when `[iroh]` is configured)
 /// and shared across all upstream dial attempts and fallback rebinds.
-pub type SharedSv2Connector =
-    Arc<dyn Sv2Connector<Message> + Send + Sync>;
+pub type SharedSv2Connector = Arc<dyn Sv2Connector + Send + Sync>;
 
 #[derive(Debug, Clone)]
 struct UpstreamIo {

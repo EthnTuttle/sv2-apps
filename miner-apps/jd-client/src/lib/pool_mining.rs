@@ -6,7 +6,11 @@ use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use stratum_apps::bitcoin_core_sv2::CancellationToken;
-use stratum_apps::{fallback_coordinator::FallbackCoordinator, task_manager::TaskManager, utils::types::Sv2Frame};
+use stratum_apps::{
+    fallback_coordinator::FallbackCoordinator,
+    task_manager::TaskManager,
+    utils::types::{InboundFrame, OutboundFrame},
+};
 
 use crate::{error::JDCErrorKind, upstream::Upstream, utils::UpstreamEntry};
 
@@ -16,8 +20,8 @@ use crate::{error::JDCErrorKind, upstream::Upstream, utils::UpstreamEntry};
 /// task and processes downstream connections.
 pub async fn initialize_upstream(
     upstream_entry: &UpstreamEntry,
-    upstream_to_channel_manager_sender: Sender<Sv2Frame>,
-    channel_manager_to_upstream_receiver: Receiver<Sv2Frame>,
+    upstream_to_channel_manager_sender: Sender<InboundFrame>,
+    channel_manager_to_upstream_receiver: Receiver<OutboundFrame>,
     cancellation_token: CancellationToken,
     fallback_coordinator: FallbackCoordinator,
     task_manager: Arc<TaskManager>,

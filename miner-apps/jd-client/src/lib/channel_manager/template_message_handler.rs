@@ -21,7 +21,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     channel_manager::{ChannelManager, DeclaredJob},
-    ehash_mint::{bip34_height_from_coinbase_prefix, ChainTipUpdateData},
+    ehash_mint::{ChainTipUpdateData, bip34_height_from_coinbase_prefix},
     error::{self, JDCError, JDCErrorKind},
     jd_mode::{JdMode, get_jd_mode},
     utils::UpstreamState,
@@ -374,7 +374,10 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
         _ = self.allocate_tokens(1).await;
 
         let Some(template_message) = template_message else {
-            warn!("Template {} superseded before tx data arrived, skipping", msg.template_id);
+            warn!(
+                "Template {} superseded before tx data arrived, skipping",
+                msg.template_id
+            );
             return Ok(());
         };
 

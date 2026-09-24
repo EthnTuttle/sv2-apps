@@ -16,18 +16,17 @@
 
 use std::sync::Arc;
 
-use async_channel::{unbounded, Receiver, Sender};
-use stratum_core::{
-    binary_sv2::{Deserialize, GetSize, Serialize},
-    codec_sv2::StandardEitherFrame,
-};
+use async_channel::{Receiver, Sender, unbounded};
 use tokio::task;
 use tracing::{debug, error, warn};
 
-use crate::network_helpers::{
-    iroh::noise_iroh_stream::NoiseIrohStream,
-    noise_generic_stream::{NoiseGenericReadHalf, NoiseGenericWriteHalf},
-    transport::ConnPair,
+use crate::{
+    network_helpers::{
+        iroh::noise_iroh_stream::NoiseIrohStream,
+        noise_generic_stream::{NoiseGenericReadHalf, NoiseGenericWriteHalf},
+        transport::ConnPair,
+    },
+    utils::types::{InboundFrame, OutboundFrame},
 };
 
 use super::duplex::IrohDuplex;
@@ -46,10 +45,7 @@ use super::duplex::IrohDuplex;
 /// lifetime of the channel pair: reader and writer tasks each hold a clone, so
 /// the QUIC connection only drops once both halves of the noise stream have
 /// terminated.
-pub struct IrohConnection<M>
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
+pub struct IrohConnection {
     /// The QUIC connection whose lifetime gates the bidi stream's reads and
     /// writes. Stored even after [`into_channels`] hands the noise halves to
     /// background tasks because dropping the [`iroh::endpoint::Connection`]
@@ -57,30 +53,24 @@ where
     /// remain usable until they explicitly drop it.
     connection: iroh::endpoint::Connection,
     /// The Noise NX stream we will pump frames over.
-    noise_stream: NoiseIrohStream<M>,
+    noise_stream: NoiseIrohStream,
     /// Cached remote EndpointId, exposed via [`remote_endpoint_id`](Self::remote_endpoint_id)
     /// before [`into_channels`] consumes the conn.
     endpoint_id: iroh::EndpointId,
 }
 
-struct ConnectionState<M>
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
-    sender_incoming: Sender<StandardEitherFrame<M>>,
-    receiver_incoming: Receiver<StandardEitherFrame<M>>,
-    sender_outgoing: Sender<StandardEitherFrame<M>>,
-    receiver_outgoing: Receiver<StandardEitherFrame<M>>,
+struct ConnectionState {
+    sender_incoming: Sender<InboundFrame>,
+    receiver_incoming: Receiver<InboundFrame>,
+    sender_outgoing: Sender<OutboundFrame>,
+    receiver_outgoing: Receiver<OutboundFrame>,
     /// Held by both tasks so the QUIC connection lives at least until both
     /// directions have closed. Also queried on each loop iteration to detect
     /// peer-side disconnects (Fedimint PR #8571).
     connection: iroh::endpoint::Connection,
 }
 
-impl<M> ConnectionState<M>
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
+impl ConnectionState {
     fn close_all(&self) {
         self.sender_incoming.close();
         self.receiver_incoming.close();
@@ -89,10 +79,7 @@ where
     }
 }
 
-impl<M> IrohConnection<M>
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
+impl IrohConnection {
     /// Build a new `IrohConnection` from the post-handshake primitives.
     ///
     /// All three values must be from the same flow: `connection` is the QUIC
@@ -101,7 +88,7 @@ where
     /// handshake time.
     pub fn new(
         connection: iroh::endpoint::Connection,
-        noise_stream: NoiseIrohStream<M>,
+        noise_stream: NoiseIrohStream,
         endpoint_id: iroh::EndpointId,
     ) -> Self {
         Self {
@@ -122,7 +109,7 @@ where
     ///
     /// Mirrors the channel-pair contract of
     /// [`crate::network_helpers::noise_connection::Connection::new`] for TCP.
-    pub fn into_channels(self) -> ConnPair<M> {
+    pub fn into_channels(self) -> ConnPair {
         let (sender_incoming, receiver_incoming) = unbounded();
         let (sender_outgoing, receiver_outgoing) = unbounded();
 
@@ -143,8 +130,8 @@ where
     }
 
     fn spawn_reader(
-        mut read_half: NoiseGenericReadHalf<IrohDuplex, M>,
-        conn_state: Arc<ConnectionState<M>>,
+        mut read_half: NoiseGenericReadHalf<IrohDuplex>,
+        conn_state: Arc<ConnectionState>,
     ) -> task::JoinHandle<()> {
         let sender_incoming = conn_state.sender_incoming.clone();
 
@@ -193,8 +180,8 @@ where
     }
 
     fn spawn_writer(
-        mut write_half: NoiseGenericWriteHalf<IrohDuplex, M>,
-        conn_state: Arc<ConnectionState<M>>,
+        mut write_half: NoiseGenericWriteHalf<IrohDuplex>,
+        conn_state: Arc<ConnectionState>,
     ) -> task::JoinHandle<()> {
         let receiver_outgoing = conn_state.receiver_outgoing.clone();
 
@@ -243,25 +230,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network_helpers::noise_generic_stream::test_fixtures::{
+        payload_of, setup_connection_frame,
+    };
     use crate::{
         key_utils::{Secp256k1PublicKey, Secp256k1SecretKey},
         network_helpers::{
             iroh::{alpn::SV2_POOL_ALPN, duplex::IrohDuplex},
-            noise_generic_stream::NoiseGenericStream,
+            noise_generic_stream::{HandshakeRole, NoiseGenericStream},
         },
     };
     use std::{
         net::{Ipv4Addr, SocketAddrV4},
         time::Duration,
     };
-    use stratum_core::{
-        binary_sv2::{Str0255, B0255},
-        codec_sv2::{HandshakeRole, StandardEitherFrame},
-        common_messages_sv2::{Protocol, SetupConnection},
-        framing_sv2::framing::Sv2Frame,
-        noise_sv2::{Initiator, Responder},
-        parsers_sv2::{AnyMessage, CommonMessages, IsSv2Message},
-    };
+    use stratum_core::noise_sv2::{Initiator, Responder};
 
     // Authority keypair shared with the existing tests.
     const TEST_PUB_KEY: &str = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
@@ -287,50 +270,10 @@ mod tests {
         Initiator::from_raw_k(pub_key).unwrap()
     }
 
-    fn build_setup_connection_frame() -> (StandardEitherFrame<AnyMessage<'static>>, Vec<u8>) {
-        let endpoint_host: B0255 = "0.0.0.0".to_string().into_bytes().try_into().unwrap();
-        let vendor: Str0255 = "test".to_string().try_into().unwrap();
-        let hardware_version: Str0255 = "test".to_string().try_into().unwrap();
-        let firmware: Str0255 = "test".to_string().try_into().unwrap();
-        let device_id: Str0255 = "test".to_string().try_into().unwrap();
-
-        let setup = SetupConnection {
-            protocol: Protocol::MiningProtocol,
-            min_version: 2,
-            max_version: 2,
-            flags: 0,
-            endpoint_host,
-            endpoint_port: 0,
-            vendor,
-            hardware_version,
-            firmware,
-            device_id,
-        };
-        let expected_payload =
-            stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode SetupConnection");
-
-        let any: AnyMessage<'static> = AnyMessage::Common(CommonMessages::SetupConnection(setup));
-        let message_type = any.message_type();
-        let sv2_frame: Sv2Frame<AnyMessage<'static>, _> =
-            Sv2Frame::from_message(any, message_type, 0, false)
-                .expect("Failed to create SetupConnection frame");
-        let either: StandardEitherFrame<AnyMessage<'static>> = StandardEitherFrame::Sv2(sv2_frame);
-        (either, expected_payload)
-    }
-
-    fn extract_payload(frame: &mut StandardEitherFrame<AnyMessage<'static>>) -> Vec<u8> {
-        match frame {
-            StandardEitherFrame::Sv2(f) => f.payload().to_vec(),
-            StandardEitherFrame::HandShake(_) => {
-                panic!("post-handshake frame should always be Sv2, got HandShake")
-            }
-        }
-    }
-
     /// Build an iroh server endpoint bound to loopback, no relay, no
     /// discovery, accepting one ALPN.
     async fn build_server_endpoint() -> (iroh::Endpoint, iroh::EndpointId, std::net::SocketAddr) {
-        use ::iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
+        use ::iroh::{Endpoint, RelayMode, SecretKey, endpoint::presets};
 
         let secret = SecretKey::generate();
         let endpoint_id = secret.public();
@@ -359,7 +302,7 @@ mod tests {
 
     /// Build a loopback iroh client endpoint with no relay / discovery.
     async fn build_client_endpoint() -> iroh::Endpoint {
-        use ::iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
+        use ::iroh::{Endpoint, RelayMode, SecretKey, endpoint::presets};
 
         Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::generate())
@@ -391,7 +334,7 @@ mod tests {
             let remote = connection.remote_id();
             let (send, recv) = connection.accept_bi().await.expect("accept_bi");
             let duplex = IrohDuplex { send, recv };
-            let noise = NoiseGenericStream::<IrohDuplex, AnyMessage<'static>>::new(
+            let noise = NoiseGenericStream::<IrohDuplex>::new(
                 duplex,
                 HandshakeRole::Responder(build_responder()),
                 Duration::from_secs(10),
@@ -399,11 +342,11 @@ mod tests {
             .await
             .expect("responder handshake");
 
-            let conn = IrohConnection::<AnyMessage<'static>>::new(connection, noise, remote);
+            let conn = IrohConnection::new(connection, noise, remote);
             let (rx, tx) = conn.into_channels();
 
             let frame = rx.recv().await.expect("recv from client");
-            tx.send(frame).await.expect("echo back to client");
+            tx.send(frame.into()).await.expect("echo back to client");
             // Hold the writer task alive briefly so the echo flushes.
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
@@ -417,7 +360,7 @@ mod tests {
         let remote = connection.remote_id();
         let (send, recv) = connection.open_bi().await.expect("open_bi");
         let duplex = IrohDuplex { send, recv };
-        let noise = NoiseGenericStream::<IrohDuplex, AnyMessage<'static>>::new(
+        let noise = NoiseGenericStream::<IrohDuplex>::new(
             duplex,
             HandshakeRole::Initiator(build_initiator()),
             Duration::from_secs(10),
@@ -425,15 +368,15 @@ mod tests {
         .await
         .expect("initiator handshake");
 
-        let conn = IrohConnection::<AnyMessage<'static>>::new(connection, noise, remote);
+        let conn = IrohConnection::new(connection, noise, remote);
         assert_eq!(conn.remote_endpoint_id(), remote);
         let (rx, tx) = conn.into_channels();
 
-        let (frame, expected_payload) = build_setup_connection_frame();
+        let (frame, expected_payload) = setup_connection_frame();
         tx.send(frame).await.expect("send frame");
 
         let mut echoed = rx.recv().await.expect("recv echo");
-        let echoed_payload = extract_payload(&mut echoed);
+        let echoed_payload = payload_of(&mut echoed);
         assert_eq!(
             echoed_payload, expected_payload,
             "round-tripped SV2 frame payload must match"

@@ -499,7 +499,7 @@ fn build_pool_target(
     let _ = &upstream_entry.iroh_relay_url;
     let _ = upstream_entry.prefer_transport;
     stratum_apps::network_helpers::transport::Sv2Target::Tcp {
-        addr,
+        addrs: vec![addr],
         authority_pubkey: Some(upstream_entry.authority_pubkey),
     }
 }
@@ -510,7 +510,7 @@ fn build_pool_target(
     upstream_entry: &UpstreamEntry,
 ) -> stratum_apps::network_helpers::transport::Sv2Target {
     stratum_apps::network_helpers::transport::Sv2Target::Tcp {
-        addr,
+        addrs: vec![addr],
         authority_pubkey: Some(upstream_entry.authority_pubkey),
     }
 }

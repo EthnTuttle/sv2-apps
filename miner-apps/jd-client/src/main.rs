@@ -2,7 +2,7 @@ use clap::Parser;
 use jd_client_sv2::JobDeclaratorClient;
 use stratum_apps::config_helpers::logging::init_logging;
 
-use crate::args::{process_cli_args, Args, Command};
+use crate::args::{Args, Command, process_cli_args};
 
 mod args;
 

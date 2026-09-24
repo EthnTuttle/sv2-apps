@@ -120,7 +120,7 @@ mod tests {
         assert_eq!(config.miner_telemetry_cidrs(), ["192.168.1.0/24"]);
         assert!(matches!(
             config.template_provider_type(),
-            TemplateProviderType::Sv2Tp { .. }
+            Some(TemplateProviderType::Sv2Tp { .. })
         ));
         assert_eq!(config.upstreams().len(), 1);
         assert_eq!(config.upstreams()[0].pool_port, 34254);

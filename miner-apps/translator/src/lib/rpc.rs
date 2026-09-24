@@ -4,8 +4,8 @@
 //! - `get_status` — returns TranslatorStatus JSON
 //! - `get_config` — returns the SV1 listen address as JSON
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use stratum_apps::network_helpers::iroh::Endpoint;
 use tokio_util::sync::CancellationToken;

@@ -68,7 +68,7 @@ use crate::{
         EhashPubkeyStore, PendingChannelShares, RegisterChannelPubkeyData, ShareReportSender,
     },
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
-    jd_mode::{get_jd_mode, JdMode, JDMode},
+    jd_mode::{JDMode, JdMode, get_jd_mode},
     utils::{
         AtomicUpstreamState, DownstreamChannelJobId, DownstreamMessage, PendingChannelRequest,
         SharesOrderedByDiff, UpstreamState,
@@ -424,18 +424,17 @@ impl ChannelManager {
         let last_warning = self.developer_mode_last_warning.load(Ordering::Relaxed);
         let interval_secs = self.developer_mode_warning_interval_mins * 60;
 
-        if now >= last_warning + interval_secs {
-            if self
+        if now >= last_warning + interval_secs
+            && self
                 .developer_mode_last_warning
                 .compare_exchange(last_warning, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
-            {
-                warn!(
-                    "DEVELOPER MODE ACTIVE - Share PoW validation is DISABLED. \
-                     This warning repeats every {} minutes.",
-                    self.developer_mode_warning_interval_mins
-                );
-            }
+        {
+            warn!(
+                "DEVELOPER MODE ACTIVE - Share PoW validation is DISABLED. \
+                 This warning repeats every {} minutes.",
+                self.developer_mode_warning_interval_mins
+            );
         }
     }
 
@@ -865,16 +864,16 @@ impl ChannelManager {
         task_manager: Arc<TaskManager>,
         cancellation_token: CancellationToken,
         fallback_coordinator: FallbackCoordinator,
-        channel_manager_sender: Sender<(DownstreamId, Mining<'static>, Option<Vec<Tlv>>)>,
+        channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> JDCResult<(), error::ChannelManager> {
         use std::time::Duration;
         use stratum_apps::network_helpers::iroh::{
             alpn::SV2_JDC_ALPN,
-            endpoint::{build_endpoint, EndpointBuildConfig},
-            listener::IrohSv2Listener,
             discovery::DiscoveryConfig,
+            endpoint::{EndpointBuildConfig, build_endpoint},
+            listener::IrohSv2Listener,
         };
         use stratum_apps::network_helpers::transport::Sv2Listener;
 
@@ -916,9 +915,7 @@ impl ChannelManager {
             "[iroh-transport] JDC downstream iroh listener ready. NodeId: {}",
             node_id
         );
-        info!(
-            "[iroh-transport] Translators can connect via iroh using this NodeId"
-        );
+        info!("[iroh-transport] Translators can connect via iroh using this NodeId");
 
         let listener = IrohSv2Listener::new(
             endpoint,
@@ -967,8 +964,7 @@ impl ChannelManager {
                                 let required_extensions_inner = required_extensions.clone();
 
                                 task_manager_clone.spawn(async move {
-                                    let downstream_id = this.channel_manager_data
-                                        .super_safe_lock(|data| data.downstream_id_factory.fetch_add(1, Ordering::Relaxed));
+                                    let downstream_id = this.downstream_id_factory.fetch_add(1, Ordering::Relaxed);
 
                                     let channel_id_factory = AtomicU32::new(1);
                                     let group_channel_id = channel_id_factory.fetch_add(1, Ordering::SeqCst);
@@ -999,11 +995,11 @@ impl ChannelManager {
                                         Some(this.channel_manager_io.ehash_sender.clone()),
                                     );
 
-                                    this.channel_manager_io.downstream_sender.super_safe_lock(|map| map.insert(downstream_id, channel_manager_sender_downstream));
+                                    this.channel_manager_io
+                                        .downstream_sender
+                                        .insert(downstream_id, channel_manager_sender_downstream);
 
-                                    this.channel_manager_data.super_safe_lock(|data| {
-                                        data.downstream.insert(downstream_id, downstream.clone());
-                                    });
+                                    this.downstream.insert(downstream_id, downstream.clone());
 
                                     downstream
                                         .start(

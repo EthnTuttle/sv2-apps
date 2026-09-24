@@ -22,10 +22,8 @@ use stratum_apps::{
             SupportedChannelTypes,
         },
         mining_sv2::*,
-        parsers_sv2::{AnyMessageOwned, Mining, MiningOwned, TemplateDistribution, Tlv},
-        template_distribution_sv2::{
-            RequestTransactionData, SetNewPrevHashOwned as SetNewPrevHashTdp,
-        },
+        parsers_sv2::{AnyMessageOwned, MiningOwned, Tlv},
+        template_distribution_sv2::SetNewPrevHashOwned as SetNewPrevHashTdp,
     },
     utils::types::OutboundFrame,
 };
@@ -149,10 +147,10 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         self.upstream_state.set(UpstreamState::NoChannel);
                         let close_channel =
                             create_close_channel_msg(msg.channel_id, "downstream not available");
-                        let close_channel = Mining::CloseChannel(close_channel);
-                        let sv2_frame: Sv2Frame = AnyMessage::Mining(close_channel)
-                            .try_into()
-                            .map_err(JDCError::shutdown)?;
+                        let close_channel = MiningOwned::CloseChannel(close_channel);
+                        let sv2_frame =
+                            OutboundFrame::from_message(AnyMessageOwned::Mining(close_channel))
+                                .map_err(JDCError::shutdown)?;
                         self.channel_manager_io
                             .upstream_sender
                             .send(sv2_frame)
@@ -166,7 +164,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 let extranonce_prefix =
                     ExtranoncePrefix::from_wire(msg.extranonce_prefix.to_owned_bytes())
                         .expect("prefix length already validated by allocator");
-                let extended_channel = ExtendedChannel::new(
+                let extended_channel = match ExtendedChannel::new(
                     msg.channel_id,
                     self.user_identity().to_string(),
                     extranonce_prefix,
@@ -174,7 +172,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     0.0,
                     true,
                     msg.extranonce_size,
-                );
+                    self.max_past_jobs,
+                ) {
+                    Ok(channel) => channel,
+                    Err(e) => {
+                        warn!("Upstream OpenExtendedMiningChannelSuccess rejected: {e:?}");
+                        return Err(JDCError::fallback(e));
+                    }
+                };
 
                 self.extranonce_allocator
                     .set(extranonce_allocator)
@@ -683,7 +688,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         }
 
         info!("Received pool job: {}", msg);
-        let msg_static = msg.clone().into_static();
+        let msg_static = msg.clone();
         let is_future = msg_static.is_future();
         let pool_job_id = msg_static.job_id;
 
@@ -715,7 +720,13 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             if !requires_standard_jobs && !empty_group_channel {
                 let mut forwarded_job = msg_static.clone();
                 forwarded_job.channel_id = group_channel_id;
-                messages.push((downstream_id, Mining::NewExtendedMiningJob(forwarded_job)).into());
+                messages.push(
+                    (
+                        downstream_id,
+                        MiningOwned::NewExtendedMiningJob(forwarded_job),
+                    )
+                        .into(),
+                );
             }
 
             // Update job_id → template_id mappings for all channels
@@ -736,9 +747,16 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
             // Register the job with each downstream extended channel so
             // validate_share() can find it when shares arrive.
-            downstream.extended_channels.for_each_mut(|_channel_id, ext_ch| {
-                ext_ch.on_pool_job(msg_static.clone());
-            });
+            downstream
+                .extended_channels
+                .for_each_mut(|channel_id, ext_ch| {
+                    if let Err(e) = ext_ch.on_pool_job(msg_static.clone()) {
+                        warn!(
+                            ?e,
+                            downstream_id, channel_id, "PoolMining: pool job rejected by channel"
+                        );
+                    }
+                });
         });
 
         for message in messages {
@@ -767,7 +785,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         }
 
         info!("Received pool prevhash: {}", msg);
-        let msg_static = msg.clone().into_static();
+        let msg_static = msg.clone();
         let pool_job_id = msg_static.job_id;
 
         // Use pool job_id as synthetic template_id (consistent with handle_new_extended_mining_job)
@@ -790,7 +808,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             .map_err(JDCError::shutdown)?;
         // Update TDP-format prevhash (used by share handlers)
         self.last_new_prev_hash
-            .set(Some(tdp_prev_hash.into_static()))
+            .set(Some(tdp_prev_hash))
             .map_err(JDCError::shutdown)?;
         // Clear cached shares (new chain tip invalidates old shares)
         self.cached_shares.clear();
@@ -810,14 +828,14 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
 
             // Forward SetNewPrevHash to group channel (non-standard-job downstreams)
             if !requires_standard_jobs && !empty_group_channel {
-                let group_prev_hash = SetNewPrevHash {
+                let group_prev_hash = SetNewPrevHashOwned {
                     channel_id: group_channel_id,
                     job_id: pool_job_id,
                     prev_hash: msg_static.prev_hash.clone(),
                     min_ntime: msg_static.min_ntime,
                     nbits: msg_static.nbits,
                 };
-                messages.push((downstream_id, Mining::SetNewPrevHash(group_prev_hash)).into());
+                messages.push((downstream_id, MiningOwned::SetNewPrevHash(group_prev_hash)).into());
             }
 
             // Update job_id → template_id mappings for all channels
@@ -835,9 +853,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
             });
 
             // Update chain_tip and activate future jobs on downstream extended channels.
-            downstream.extended_channels.for_each_mut(|_channel_id, ext_ch| {
-                ext_ch.on_pool_prev_hash(msg_static.clone());
-            });
+            downstream
+                .extended_channels
+                .for_each_mut(|_channel_id, ext_ch| {
+                    ext_ch.on_pool_prev_hash(msg_static.clone());
+                });
         });
 
         for message in messages {
@@ -1018,4 +1038,3 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         Ok(())
     }
 }
-

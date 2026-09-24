@@ -27,29 +27,24 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc::{
-    channel as mpsc_channel, error::TryRecvError, Receiver as MpscReceiver, Sender as MpscSender,
-};
 use ehash_core::EhashPubkey;
-use ehash_sv2::{
-    binary_sv2::{CompressedPubKey, U256},
-    BlockFoundReport, ChainTipUpdate, EhashMessage,
-    ShareReport,
-};
 use ehash_sv2::parsers_sv2::IsSv2Message;
+use ehash_sv2::{
+    BlockFoundReport, ChainTipUpdate, EhashMessage, ShareReport,
+    binary_sv2::{CompressedPubKey, U256},
+};
 use stratum_apps::{
-    custom_mutex::Mutex,
     key_utils::Secp256k1PublicKey,
     network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf},
-    stratum_core::{
-        bitcoin::ScriptBuf, buffer_sv2::Slice, codec_sv2::HandshakeRole,
-        framing_sv2::framing::Sv2Frame, noise_sv2::Initiator,
-    },
+    stratum_core::{bitcoin::ScriptBuf, framing_sv2::framing::MessageFrame, noise_sv2::Initiator},
+    sync::SharedLock,
 };
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::{
+    Receiver as MpscReceiver, Sender as MpscSender, channel as mpsc_channel, error::TryRecvError,
+};
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info, warn};
 
@@ -296,7 +291,9 @@ impl MintMessageSender {
                             "ehash mint: share queued (try_send Ok)"
                         );
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(MintMessage::ShareReport(report))) => {
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(
+                        MintMessage::ShareReport(report),
+                    )) => {
                         let share_hash = hex::encode(&report.share_hash[..8]);
                         error!(
                             share_hash = %share_hash,
@@ -356,7 +353,7 @@ pub struct EhashMintClient {
     /// Sender channel for mint messages (non-blocking)
     message_sender: MpscSender<MintMessage>,
     /// Pubkey store (shared with channel manager)
-    pubkey_store: Arc<Mutex<EhashPubkeyStore>>,
+    pubkey_store: SharedLock<EhashPubkeyStore>,
 }
 
 impl EhashMintClient {
@@ -378,7 +375,7 @@ impl EhashMintClient {
         // Bounded channel to provide backpressure if mint connection is slow
         // Channel size of 10000 provides buffer for ~10 seconds at 1000 shares/sec
         let (message_sender, message_receiver) = mpsc_channel(10000);
-        let pubkey_store = Arc::new(Mutex::new(EhashPubkeyStore::new()));
+        let pubkey_store = SharedLock::new(EhashPubkeyStore::new());
 
         let client = Self {
             config: config.clone(),
@@ -395,8 +392,8 @@ impl EhashMintClient {
     }
 
     /// Get a reference to the pubkey store for use by channel manager.
-    pub fn pubkey_store(&self) -> Arc<Mutex<EhashPubkeyStore>> {
-        Arc::clone(&self.pubkey_store)
+    pub fn pubkey_store(&self) -> SharedLock<EhashPubkeyStore> {
+        self.pubkey_store.clone()
     }
 
     /// Get a sender for submitting messages to the mint.
@@ -449,7 +446,7 @@ enum ConnectionState {
     /// Not connected, will attempt to connect.
     Disconnected,
     /// Connected with write half of the stream.
-    Connected(NoiseTcpWriteHalf<EhashMessage<'static>>),
+    Connected(Box<NoiseTcpWriteHalf>),
 }
 
 /// State for tracking file fallback.
@@ -525,8 +522,8 @@ impl FallbackState {
 
         // Write as JSON line
         let json = serde_json::json!({
-            "pubkey": hex::encode(&report.pubkey),
-            "share_hash": hex::encode(&report.share_hash),
+            "pubkey": hex::encode(report.pubkey),
+            "share_hash": hex::encode(report.share_hash),
             "difficulty_ratio": report.difficulty_ratio,
             "block_found": report.block_found,
             "timestamp": std::time::SystemTime::now()
@@ -549,7 +546,7 @@ impl FallbackState {
 async fn connect_to_mint(
     addr: std::net::SocketAddr,
     authority_pubkey: &Secp256k1PublicKey,
-) -> Result<(NoiseTcpWriteHalf<EhashMessage<'static>>, ScriptBuf), String> {
+) -> Result<(NoiseTcpWriteHalf, ScriptBuf), String> {
     // Connect TCP with timeout
     let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
         .await
@@ -561,18 +558,13 @@ async fn connect_to_mint(
         .map_err(|e| format!("Failed to create initiator: {:?}", e))?;
 
     // Perform Noise handshake
-    // We need to import the NoiseTcpStream type for EhashMessage
     use stratum_apps::network_helpers::noise_stream::NoiseTcpStream;
 
     // Use a 30 second timeout for noise handshake
     let handshake_timeout = std::time::Duration::from_secs(30);
-    let noise_stream = NoiseTcpStream::<EhashMessage<'static>>::new(
-        stream,
-        HandshakeRole::Initiator(initiator),
-        handshake_timeout,
-    )
-    .await
-    .map_err(|e| format!("Noise handshake failed: {:?}", e))?;
+    let noise_stream = NoiseTcpStream::connect(stream, initiator, handshake_timeout)
+        .await
+        .map_err(|e| format!("Noise handshake failed: {:?}", e))?;
 
     // Split: keep read half alive to receive MintConnectionSetup
     let (mut read_half, write_half) = noise_stream.into_split();
@@ -593,30 +585,16 @@ async fn connect_to_mint(
 }
 
 /// Read and parse the `MintConnectionSetup` message from the mint.
-async fn read_mint_connection_setup(
-    read_half: &mut NoiseTcpReadHalf<EhashMessage<'static>>,
-) -> Result<ScriptBuf, String> {
-    use stratum_apps::stratum_core::codec_sv2::StandardEitherFrame;
+async fn read_mint_connection_setup(read_half: &mut NoiseTcpReadHalf) -> Result<ScriptBuf, String> {
     use ehash_sv2::EhashParserError;
 
-    let frame: StandardEitherFrame<EhashMessage<'static>> = read_half
+    let mut frame = read_half
         .read_frame()
         .await
         .map_err(|e| format!("read_frame error: {:?}", e))?;
 
-    // Convert to Sv2Frame to access header and payload
-    use stratum_apps::stratum_core::framing_sv2::framing::Sv2Frame;
-    let mut sv2_frame: Sv2Frame<EhashMessage<'static>, _> = frame
-        .try_into()
-        .map_err(|_| "Failed to convert to Sv2Frame".to_string())?;
-
-    let header = sv2_frame
-        .get_header()
-        .ok_or("Missing frame header")?;
-    let msg_type = header.msg_type();
-
-    let mut payload_bytes = sv2_frame.payload().to_vec();
-    let message: EhashMessage<'_> = (msg_type, payload_bytes.as_mut_slice())
+    let msg_type = frame.header().msg_type();
+    let message: EhashMessage<'_> = (msg_type, frame.payload())
         .try_into()
         .map_err(|e: EhashParserError| format!("Parse error: {:?}", e))?;
 
@@ -635,18 +613,14 @@ async fn read_mint_connection_setup(
 
 /// Convert ShareReportData to an EhashMessage and send it.
 async fn send_share_report(
-    writer: &mut NoiseTcpWriteHalf<EhashMessage<'static>>,
+    writer: &mut NoiseTcpWriteHalf,
     report: &ShareReportData,
 ) -> Result<(), String> {
     // Create the wire-format message
-    let pubkey: CompressedPubKey = report
-        .pubkey
-        .to_vec()
-        .try_into()
-        .map_err(|_| "Invalid pubkey length")?;
-    let share_hash: U256 = report.share_hash.into();
+    let pubkey: CompressedPubKey = (&report.pubkey).into();
+    let share_hash: U256 = (&report.share_hash).into();
 
-    let message: EhashMessage<'static> = if report.block_found {
+    let message: EhashMessage<'_> = if report.block_found {
         BlockFoundReport::new(pubkey, share_hash, report.difficulty_ratio).into()
     } else {
         ShareReport::new(pubkey, share_hash, report.difficulty_ratio).into()
@@ -657,33 +631,30 @@ async fn send_share_report(
 
 /// Convert ChainTipUpdateData to an EhashMessage and send it.
 async fn send_chain_tip_update(
-    writer: &mut NoiseTcpWriteHalf<EhashMessage<'static>>,
+    writer: &mut NoiseTcpWriteHalf,
     update: &ChainTipUpdateData,
 ) -> Result<(), String> {
-    let prev_hash: U256 = update.prev_hash.into();
-    let message: EhashMessage<'static> =
+    let prev_hash: U256 = (&update.prev_hash).into();
+    let message: EhashMessage<'_> =
         ChainTipUpdate::new(prev_hash, update.height, update.n_bits).into();
     send_ehash_message(writer, message).await
 }
 
 /// Send an EhashMessage over the Noise connection.
 async fn send_ehash_message(
-    writer: &mut NoiseTcpWriteHalf<EhashMessage<'static>>,
-    message: EhashMessage<'static>,
+    writer: &mut NoiseTcpWriteHalf,
+    message: EhashMessage<'_>,
 ) -> Result<(), String> {
     // Get message metadata using IsSv2Message trait
     let message_type = message.message_type();
     let extension_type = message.extension_type();
     let channel_bit = message.channel_bit();
 
-    // Create frame with Slice buffer type to match StandardEitherFrame
-    let frame: Sv2Frame<EhashMessage<'static>, Slice> =
-        Sv2Frame::from_message(message, message_type, extension_type, channel_bit)
-            .ok_or("Failed to create frame: payload too large")?;
+    let frame = MessageFrame::from_message(message, message_type, extension_type, channel_bit)
+        .map_err(|e| format!("Failed to create frame: {e:?}"))?;
 
-    // Send - Frame<T, B> implements From<Sv2Frame<T, B>>
     writer
-        .write_frame(frame.into())
+        .write_frame(frame)
         .await
         .map_err(|e| format!("Write failed: {:?}", e))?;
 
@@ -706,7 +677,7 @@ async fn run_mint_task(
     };
 
     let authority_pubkey = match &config.authority_pubkey {
-        Some(pk) => pk.clone(),
+        Some(pk) => *pk,
         None => {
             error!("ehash-mint authority pubkey not configured, task exiting");
             return;
@@ -759,11 +730,14 @@ async fn run_mint_task(
                                 "address": addr.to_string(),
                                 "script_len": script_len
                             );
-                            info!(script_len, "MintConnectionSetup script forwarded to JDC startup");
+                            info!(
+                                script_len,
+                                "MintConnectionSetup script forwarded to JDC startup"
+                            );
                         }
                     }
 
-                    connection_state = ConnectionState::Connected(writer);
+                    connection_state = ConnectionState::Connected(Box::new(writer));
                     retry_delay = Duration::from_millis(INITIAL_RETRY_DELAY_MS);
 
                     // Drain buffer
@@ -1025,7 +999,10 @@ pub fn create_share_report(
 /// (in big-endian) represents higher difficulty and yields a higher ratio.
 ///
 /// Returns None if the share hash is all zeros (impossible in practice).
-pub fn difficulty_ratio_from_hash(share_hash_le: &[u8; 32], network_target_le: &[u8]) -> Option<f64> {
+pub fn difficulty_ratio_from_hash(
+    share_hash_le: &[u8; 32],
+    network_target_le: &[u8],
+) -> Option<f64> {
     // Convert both to big-endian for MSB comparison
     let mut hash_be = *share_hash_le;
     hash_be.reverse();
@@ -1346,11 +1323,7 @@ mod tests {
             ratio
         );
         // 0x0345 / 0x0200 ≈ 1.63
-        assert!(
-            (ratio - 1.63).abs() < 0.1,
-            "Expected ~1.63, got {}",
-            ratio
-        );
+        assert!((ratio - 1.63).abs() < 0.1, "Expected ~1.63, got {}", ratio);
     }
 
     #[test]

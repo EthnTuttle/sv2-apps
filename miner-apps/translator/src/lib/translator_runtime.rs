@@ -6,17 +6,17 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use async_channel::{Receiver, Sender, unbounded};
-use stratum_apps::{
-    fallback_coordinator::FallbackCoordinator,
-    payout::PayoutMode,
-    stratum_core::parsers_sv2::MiningOwned,
-    task_manager::TaskManager,
-    network_helpers::transport::{CompositeSv2Connector, Sv2Connector},
-    utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, Message, OutboundFrame},
-};
 #[cfg(feature = "iroh-transport")]
 use stratum_apps::network_helpers::iroh::{
     alpn::SV2_POOL_ALPN, connector::IrohSv2Connector, endpoint::build_endpoint,
+};
+use stratum_apps::{
+    fallback_coordinator::FallbackCoordinator,
+    network_helpers::transport::{CompositeSv2Connector, Sv2Connector},
+    payout::PayoutMode,
+    stratum_core::parsers_sv2::MiningOwned,
+    task_manager::TaskManager,
+    utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
 };
 use tracing::{debug, error, info, warn};
 
@@ -51,7 +51,7 @@ pub(super) struct TranslatorRuntime<State> {
     upstream_addresses: Vec<UpstreamEntry>,
     /// Shared outbound dialer (TCP, plus iroh when configured); built once and reused for
     /// every upstream dial, including fallback reconnects.
-    connector: Arc<dyn Sv2Connector<Message> + Send + Sync>,
+    connector: Arc<dyn Sv2Connector + Send + Sync>,
     /// Status counters served by the ehash RPC handler on the shared iroh endpoint.
     #[cfg(feature = "iroh-transport")]
     rpc_status: RpcStatus,
@@ -321,22 +321,24 @@ impl TranslatorRuntime<Init> {
 
 impl TranslatorRuntime<IoReady> {
     fn bootstrap_channel_manager(self) -> TranslatorRuntime<ChannelManagerReady> {
-        let channel_manager = Arc::new(ChannelManager::new(
-            self.state.io.channel_manager_to_upstream_sender.clone(),
-            self.state.io.upstream_to_channel_manager_receiver.clone(),
-            self.state.io.channel_manager_to_sv1_server_sender.clone(),
-            self.state.io.sv1_server_to_channel_manager_receiver.clone(),
-            self.translator.config.supported_extensions.clone(),
-            self.translator.config.required_extensions.clone(),
-            self.tproxy_mode,
-            self.translator.config.max_past_jobs,
-            #[cfg(feature = "monitoring")]
-            self.translator
-                .config
-                .downstream_difficulty_config
-                .enable_vardiff,
-        )
-        .with_ehash_hpub(self.translator.config.parsed_ehash_hpub()));
+        let channel_manager = Arc::new(
+            ChannelManager::new(
+                self.state.io.channel_manager_to_upstream_sender.clone(),
+                self.state.io.upstream_to_channel_manager_receiver.clone(),
+                self.state.io.channel_manager_to_sv1_server_sender.clone(),
+                self.state.io.sv1_server_to_channel_manager_receiver.clone(),
+                self.translator.config.supported_extensions.clone(),
+                self.translator.config.required_extensions.clone(),
+                self.tproxy_mode,
+                self.translator.config.max_past_jobs,
+                #[cfg(feature = "monitoring")]
+                self.translator
+                    .config
+                    .downstream_difficulty_config
+                    .enable_vardiff,
+            )
+            .with_ehash_hpub(self.translator.config.parsed_ehash_hpub()),
+        );
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
@@ -741,7 +743,7 @@ impl TranslatorRuntime<Running> {
 /// Output of [`build_connector`]: the outbound dialer plus, when iroh is
 /// active, a clone of the endpoint suitable for the inbound RPC accept loop.
 struct ConnectorOutput {
-    connector: Arc<dyn Sv2Connector<Message> + Send + Sync>,
+    connector: Arc<dyn Sv2Connector + Send + Sync>,
     #[cfg(feature = "iroh-transport")]
     rpc_endpoint: Option<stratum_apps::network_helpers::iroh::Endpoint>,
 }

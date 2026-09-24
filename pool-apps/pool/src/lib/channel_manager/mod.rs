@@ -253,8 +253,8 @@ impl ChannelManager {
             .load(AtomicOrdering::Relaxed);
         let interval_secs = self.developer_mode_warning_interval_mins * 60;
 
-        if now >= last_warning + interval_secs {
-            if self
+        if now >= last_warning + interval_secs
+            && self
                 .developer_mode_last_warning
                 .compare_exchange(
                     last_warning,
@@ -263,13 +263,12 @@ impl ChannelManager {
                     AtomicOrdering::Relaxed,
                 )
                 .is_ok()
-            {
-                warn!(
-                    "DEVELOPER MODE ACTIVE - Share PoW validation is DISABLED. \
-                     This warning repeats every {} minutes.",
-                    self.developer_mode_warning_interval_mins
-                );
-            }
+        {
+            warn!(
+                "DEVELOPER MODE ACTIVE - Share PoW validation is DISABLED. \
+                 This warning repeats every {} minutes.",
+                self.developer_mode_warning_interval_mins
+            );
         }
     }
 

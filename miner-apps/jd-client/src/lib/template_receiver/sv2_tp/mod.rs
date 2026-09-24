@@ -427,7 +427,7 @@ fn build_tp_target(
     // Phase 4b (outbound iroh connectors) not yet wired; always use TCP.
     let _ = iroh_cfg;
     stratum_apps::network_helpers::transport::Sv2Target::Tcp {
-        addr,
+        addrs: vec![addr],
         authority_pubkey: public_key,
     }
 }
@@ -438,7 +438,7 @@ fn build_tp_target(
     public_key: Option<Secp256k1PublicKey>,
 ) -> stratum_apps::network_helpers::transport::Sv2Target {
     stratum_apps::network_helpers::transport::Sv2Target::Tcp {
-        addr,
+        addrs: vec![addr],
         authority_pubkey: public_key,
     }
 }

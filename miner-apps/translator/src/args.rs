@@ -88,13 +88,8 @@ fn apply_pair_to_config(
 ) -> Result<(), String> {
     use toml_edit::DocumentMut;
 
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        format!(
-            "Cannot read config file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    let content = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("Cannot read config file '{}': {}", config_path.display(), e))?;
 
     let mut doc: DocumentMut = content.parse::<DocumentMut>().map_err(|e| {
         format!(

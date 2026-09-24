@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use std::net::SocketAddr;
+#[cfg(feature = "iroh-transport")]
+use stratum_apps::network_helpers::transport::PreferTransport;
 use stratum_apps::{
     config_helpers::opt_path_from_toml,
     key_utils::Secp256k1PublicKey,
     payout::{MissingMinerPayoutMode, PayoutMode, PayoutModeError},
     utils::types::{Hashrate, SharesPerMinute},
 };
-#[cfg(feature = "iroh-transport")]
-use stratum_apps::network_helpers::transport::PreferTransport;
 
 /// Configuration for the Translator.
 #[derive(Debug, Deserialize, Clone)]
@@ -787,7 +787,10 @@ mod max_past_jobs_tests {
             let (node_id, pair_token, pubkey) = parse_pair_invitation(&uri).unwrap();
             assert_eq!(node_id, "k51qzi5uqu5dlnodeidsomething");
             assert_eq!(pair_token, token);
-            assert_eq!(pubkey, "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72");
+            assert_eq!(
+                pubkey,
+                "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+            );
         }
 
         #[test]

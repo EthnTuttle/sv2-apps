@@ -48,9 +48,11 @@ use crate::{
     channel_manager::{
         ChannelManager, ChannelManagerIo, SOLO_FULL_EXTRANONCE_SIZE, SharesOrderedByDiff,
     },
-    ehash_mint::{difficulty_ratio_from_hash, PendingChannelShares, PendingShareData, ShareReportData},
+    ehash_mint::{
+        PendingChannelShares, PendingShareData, ShareReportData, difficulty_ratio_from_hash,
+    },
     error::{self, JDCError, JDCErrorKind},
-    jd_mode::{get_jd_mode, JdMode},
+    jd_mode::{JdMode, get_jd_mode},
     utils::{add_share_to_cache, create_close_channel_msg},
 };
 
@@ -486,7 +488,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
         if get_jd_mode() == JdMode::PoolMining {
             return self
                 .handle_open_extended_mining_channel_pool_mining(
-                    downstream_id, request_id, &user_identity, &msg,
+                    downstream_id,
+                    request_id,
+                    &user_identity,
+                    &msg,
                 )
                 .await;
         }
@@ -620,8 +625,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .expect("valid extranonce prefix"),
                     extranonce_size: extended_channel.get_rollable_extranonce_size(),
                     group_channel_id,
-                }
-                ;
+                };
 
                 let full_extranonce_size = extended_channel.get_full_extranonce_size();
                 messages.push(
@@ -1336,7 +1340,7 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     data.extend_from_slice(&msg.nonce.to_le_bytes());
                     data.extend_from_slice(&msg.ntime.to_le_bytes());
                     let dev_hash = sha256d::Hash::hash(&data);
-                    Ok(ShareValidationResult::Valid(dev_hash.into()))
+                    Ok(ShareValidationResult::Valid(dev_hash))
                 } else {
                     extended_channel.validate_share(msg.clone())
                 };
@@ -1675,17 +1679,16 @@ impl ChannelManager {
         downstream_id: usize,
         request_id: u32,
         user_identity: &str,
-        msg: &OpenExtendedMiningChannel<'_>,
-    ) -> Result<(), <Self as HandleMiningMessagesFromClientAsync>::Error> {
+        msg: &OpenExtendedMiningChannelOwned,
+    ) -> Result<(), <Self as HandleMiningMessagesFromClientOwnedAsync>::Error> {
         let nominal_hash_rate = msg.nominal_hash_rate;
-        let requested_max_target =
-            Target::from_le_bytes(msg.max_target.as_ref().try_into().unwrap());
+        let requested_max_target = Target::from_le_bytes(msg.max_target.to_array());
         let requested_min_rollable_extranonce_size = msg.min_extranonce_size;
 
         let build_error = |code: &str| {
-            Mining::OpenMiningChannelError(OpenMiningChannelError {
+            MiningOwned::OpenMiningChannelError(OpenMiningChannelErrorOwned {
                 request_id,
-                error_code: code.to_string().try_into().expect("valid error code"),
+                error_code: code.try_into().expect("valid error code"),
             })
         };
 
@@ -1701,9 +1704,7 @@ impl ChannelManager {
                     "PoolMining: no pool job/prevhash yet, queueing open channel request"
                 );
                 self.pending_downstream_requests
-                    .with(|pending| {
-                        pending.push_back((downstream_id, msg.clone().into_static()).into())
-                    })
+                    .with(|pending| pending.push_back((downstream_id, msg.clone()).into()))
                     .map_err(JDCError::shutdown)?;
                 return Ok(());
             }
@@ -1712,8 +1713,9 @@ impl ChannelManager {
         let messages: Vec<RouteMessageTo> =
             self.with_registered_downstream(downstream_id, |downstream| {
                 let mut messages: Vec<RouteMessageTo> = vec![];
-                let extended_channel_id =
-                    downstream.channel_id_factory.fetch_add(1, Ordering::Relaxed);
+                let extended_channel_id = downstream
+                    .channel_id_factory
+                    .fetch_add(1, Ordering::Relaxed);
 
                 let extranonce_prefix = match self
                     .extranonce_allocator
@@ -1725,11 +1727,9 @@ impl ChannelManager {
                     Ok(p) => p,
                     Err(e) => {
                         error!(?e, "Extranonce prefix error");
-                        return Ok(vec![(
-                            downstream_id,
-                            build_error("min-extranonce-size-too-large"),
-                        )
-                            .into()]);
+                        return Ok(vec![
+                            (downstream_id, build_error("min-extranonce-size-too-large")).into(),
+                        ]);
                     }
                 };
 
@@ -1748,7 +1748,8 @@ impl ChannelManager {
                 downstream
                     .group_channel
                     .with(|channel| channel.set_full_extranonce_size(full_extranonce_size))
-                    .map_err(JDCError::shutdown)?;
+                    .map_err(JDCError::shutdown)?
+                    .map_err(|e| JDCError::disconnect(e, downstream_id))?;
 
                 let rollable_extranonce_size = full_extranonce_size - extranonce_prefix.len();
                 let pool_tag_string = self.pool_tag_string.get().map_err(JDCError::shutdown)?;
@@ -1765,6 +1766,7 @@ impl ChannelManager {
                     self.shares_per_minute,
                     pool_tag_string,
                     self.miner_tag_string.clone(),
+                    self.max_past_jobs,
                 ) {
                     Ok(c) => c,
                     Err(e) => {
@@ -1784,7 +1786,7 @@ impl ChannelManager {
                     .map_err(JDCError::shutdown)?;
 
                 // 1. Send OpenExtendedMiningChannelSuccess
-                let open_extended_mining_channel_success = OpenExtendedMiningChannelSuccess {
+                let open_extended_mining_channel_success = OpenExtendedMiningChannelSuccessOwned {
                     request_id,
                     channel_id: extended_channel_id,
                     target: extended_channel.get_target().to_le_bytes().into(),
@@ -1795,15 +1797,14 @@ impl ChannelManager {
                         .expect("valid extranonce prefix"),
                     extranonce_size: extended_channel.get_rollable_extranonce_size(),
                     group_channel_id,
-                }
-                .into_static();
+                };
 
                 let full_extranonce_size = extended_channel.get_full_extranonce_size();
 
                 messages.push(
                     (
                         downstream_id,
-                        Mining::OpenExtendedMiningChannelSuccess(
+                        MiningOwned::OpenExtendedMiningChannelSuccess(
                             open_extended_mining_channel_success,
                         ),
                     )
@@ -1816,10 +1817,15 @@ impl ChannelManager {
                 forwarded_job.channel_id = extended_channel_id;
 
                 // Register the pool job for share validation
-                extended_channel.on_pool_job(forwarded_job.clone());
+                if let Err(e) = extended_channel.on_pool_job(forwarded_job.clone()) {
+                    warn!(
+                        ?e,
+                        downstream_id, "PoolMining: pool job rejected by new channel"
+                    );
+                }
 
                 // Set chain_tip and activate the job
-                let prev_hash_for_channel = SetNewPrevHash {
+                let prev_hash_for_channel = SetNewPrevHashOwned {
                     channel_id: extended_channel_id,
                     job_id: pool_job_id,
                     prev_hash: last_pool_prev_hash.prev_hash.clone(),
@@ -1828,19 +1834,29 @@ impl ChannelManager {
                 };
                 extended_channel.on_pool_prev_hash(prev_hash_for_channel);
 
-                messages
-                    .push((downstream_id, Mining::NewExtendedMiningJob(forwarded_job)).into());
+                messages.push(
+                    (
+                        downstream_id,
+                        MiningOwned::NewExtendedMiningJob(forwarded_job),
+                    )
+                        .into(),
+                );
 
                 // 3. Send last_pool_prev_hash as SetNewPrevHash (with adjusted channel_id)
-                let set_new_prev_hash_mining = SetNewPrevHash {
+                let set_new_prev_hash_mining = SetNewPrevHashOwned {
                     channel_id: extended_channel_id,
                     job_id: pool_job_id,
                     prev_hash: last_pool_prev_hash.prev_hash.clone(),
                     min_ntime: last_pool_prev_hash.min_ntime,
                     nbits: last_pool_prev_hash.nbits,
                 };
-                messages
-                    .push((downstream_id, Mining::SetNewPrevHash(set_new_prev_hash_mining)).into());
+                messages.push(
+                    (
+                        downstream_id,
+                        MiningOwned::SetNewPrevHash(set_new_prev_hash_mining),
+                    )
+                        .into(),
+                );
 
                 // 4. Register the channel and update mappings
                 downstream

@@ -16,9 +16,9 @@ pub mod config;
 mod downstream;
 pub mod ehash_mint;
 pub mod error;
+mod io_task;
 #[cfg(feature = "iroh-transport")]
 pub mod iroh_admin;
-mod io_task;
 pub mod jd_mode;
 mod jdc_runtime;
 mod job_declarator;
@@ -50,9 +50,10 @@ impl JobDeclaratorClient {
             shutdown_notify: Arc::new(Notify::new()),
             is_alive: Arc::new(AtomicBool::new(true)),
             #[cfg(feature = "iroh-transport")]
-            iroh_admission: stratum_apps::network_helpers::iroh::admission::AdmissionHandle::pair_then_allowlist(
-                std::collections::BTreeSet::new(),
-            ),
+            iroh_admission:
+                stratum_apps::network_helpers::iroh::admission::AdmissionHandle::pair_then_allowlist(
+                    std::collections::BTreeSet::new(),
+                ),
         }
     }
 

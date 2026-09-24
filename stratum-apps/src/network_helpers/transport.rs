@@ -20,31 +20,26 @@ use std::net::SocketAddr;
 use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
 use std::time::Duration;
-use stratum_core::{
-    binary_sv2::{Deserialize, GetSize, Serialize},
-    codec_sv2::{HandshakeRole, StandardEitherFrame},
-    noise_sv2::{Initiator, Responder},
-};
+use stratum_core::noise_sv2::{Initiator, Responder};
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 #[cfg(feature = "iroh-transport")]
 use tracing::{debug, warn};
 
 use crate::{
     key_utils::{Secp256k1PublicKey, Secp256k1SecretKey},
-    network_helpers::{noise_connection::Connection, Error, TCP_CONNECT_TIMEOUT},
+    network_helpers::{Error, TCP_CONNECT_TIMEOUT, noise_connection::Connection},
+    utils::types::{InboundFrame, OutboundFrame},
 };
 
 /// Channel pair returned by every connect/accept.
 ///
 /// Consumers process incoming frames via the [`Receiver`] and queue outbound
-/// frames via the [`Sender`]. This matches the shape of
-/// [`crate::network_helpers::noise_connection::Connection::new`] so the
+/// frames via the [`Sender`]. This matches the shape returned by
+/// [`crate::network_helpers::noise_connection::Connection::connect`] so the
 /// transport-agnostic API is a drop-in replacement for the existing TCP+Noise
-/// pattern at the 9 listener and 12 dial sites in the SV2 reference apps.
-pub type ConnPair<M> = (
-    Receiver<StandardEitherFrame<M>>,
-    Sender<StandardEitherFrame<M>>,
-);
+/// pattern in the SV2 reference apps.
+pub type ConnPair = (Receiver<InboundFrame>, Sender<OutboundFrame>);
 
 /// What a remote peer presents on the wire.
 ///
@@ -113,8 +108,8 @@ impl PeerIdentity {
 pub enum Sv2Target {
     /// TCP-only target.
     Tcp {
-        /// Resolved TCP address to dial.
-        addr: SocketAddr,
+        /// Resolved TCP addresses to dial, tried in order until one accepts.
+        addrs: Vec<SocketAddr>,
         /// `None` disables authority pubkey verification (encrypted but
         /// unauthenticated; used in dev/test).
         authority_pubkey: Option<Secp256k1PublicKey>,
@@ -136,12 +131,9 @@ pub enum Sv2Target {
 ///   * `IrohSv2Connector` (Wave 3b) — iroh QUIC + Noise inside.
 ///   * A future "dual" connector that owns both and applies fallback order.
 #[async_trait]
-pub trait Sv2Connector<M>: Send + Sync
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
+pub trait Sv2Connector: Send + Sync {
     /// Dial the given target and return the framed channel pair on success.
-    async fn connect(&self, target: &Sv2Target) -> Result<ConnPair<M>, Error>;
+    async fn connect(&self, target: &Sv2Target) -> Result<ConnPair, Error>;
 }
 
 /// Inbound listener abstraction.
@@ -151,14 +143,11 @@ where
 ///   * `IrohSv2Listener` (Wave 3b) — iroh QUIC + Noise responder.
 ///   * A future "dual" listener that fans two accept tasks into one channel.
 #[async_trait]
-pub trait Sv2Listener<M>: Send + Sync
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
+pub trait Sv2Listener: Send + Sync {
     /// Accept the next inbound connection. Returns the peer's identity (as
     /// known at accept time — see [`PeerIdentity`]) and the framed channel
     /// pair.
-    async fn accept(&self) -> Result<(PeerIdentity, ConnPair<M>), Error>;
+    async fn accept(&self) -> Result<(PeerIdentity, ConnPair), Error>;
 }
 
 // =====================================================================
@@ -166,7 +155,7 @@ where
 // =====================================================================
 
 /// TCP+Noise connector. Wraps the existing `connect_with_noise` /
-/// `Connection::new` behavior so app code that has migrated to the
+/// `Connection::connect` behavior so app code that has migrated to the
 /// transport trait still gets the unmodified TCP path.
 ///
 /// This connector has no iroh dependency and is always available (i.e.
@@ -180,43 +169,43 @@ impl TcpSv2Connector {
         Self
     }
 
-    /// Dial `addr` over TCP, run the SV2 Noise NX initiator handshake, and
-    /// return the framed channel pair. If `authority_pubkey` is `Some`, the
-    /// server's Noise NX certificate is verified against it; if `None`, the
-    /// dial is encrypted but unauthenticated (intended for dev/test).
-    async fn dial_tcp<M>(
+    /// Dial `addrs` over TCP (each address in turn, until one accepts), run
+    /// the SV2 Noise NX initiator handshake, and return the framed channel
+    /// pair. If `authority_pubkey` is `Some`, the server's Noise NX
+    /// certificate is verified against it; if `None`, the dial is encrypted
+    /// but unauthenticated (intended for dev/test).
+    ///
+    /// The reader and writer tasks behind the pair run until either side of
+    /// the pair is dropped or the socket closes.
+    async fn dial_tcp(
         &self,
-        addr: SocketAddr,
+        addrs: &[SocketAddr],
         authority_pubkey: Option<Secp256k1PublicKey>,
-    ) -> Result<ConnPair<M>, Error>
-    where
-        M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-    {
-        let stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+    ) -> Result<ConnPair, Error> {
+        let first = *addrs
+            .first()
+            .ok_or_else(|| Error::TcpConnectFailed("no TCP address to dial".to_string()))?;
+        let stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addrs))
             .await
-            .map_err(|_| Error::TcpConnectTimeout(addr))?
-            .map_err(|e| Error::TcpConnectFailed(format!("connect {addr}: {e}")))?;
+            .map_err(|_| Error::TcpConnectTimeout(first))?
+            .map_err(|e| Error::TcpConnectFailed(format!("connect {addrs:?}: {e}")))?;
 
         let initiator = match authority_pubkey {
             Some(key) => Initiator::from_raw_k(key.into_bytes()).map_err(|_| Error::InvalidKey)?,
             None => Initiator::without_pk().map_err(|_| Error::InvalidKey)?,
         };
-        let pair = Connection::new::<M>(stream, HandshakeRole::Initiator(initiator)).await?;
-        Ok(pair)
+        Connection::connect::<OutboundFrame>(stream, initiator, CancellationToken::new()).await
     }
 }
 
 #[async_trait]
-impl<M> Sv2Connector<M> for TcpSv2Connector
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
-    async fn connect(&self, target: &Sv2Target) -> Result<ConnPair<M>, Error> {
+impl Sv2Connector for TcpSv2Connector {
+    async fn connect(&self, target: &Sv2Target) -> Result<ConnPair, Error> {
         match target {
             Sv2Target::Tcp {
-                addr,
+                addrs,
                 authority_pubkey,
-            } => self.dial_tcp(*addr, *authority_pubkey).await,
+            } => self.dial_tcp(addrs, *authority_pubkey).await,
 
             #[cfg(feature = "iroh-transport")]
             Sv2Target::Iroh { .. } => Err(Error::WrongTargetForTransport(
@@ -266,11 +255,8 @@ impl TcpSv2Listener {
 }
 
 #[async_trait]
-impl<M> Sv2Listener<M> for TcpSv2Listener
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
-    async fn accept(&self) -> Result<(PeerIdentity, ConnPair<M>), Error> {
+impl Sv2Listener for TcpSv2Listener {
+    async fn accept(&self) -> Result<(PeerIdentity, ConnPair), Error> {
         let (stream, _peer_addr) = self
             .listener
             .accept()
@@ -284,7 +270,8 @@ where
         )
         .map_err(|_| Error::InvalidKey)?;
 
-        let pair = Connection::new::<M>(stream, HandshakeRole::Responder(responder)).await?;
+        let pair = Connection::accept::<OutboundFrame>(stream, responder, CancellationToken::new())
+            .await?;
 
         // Noise NX authenticates only the server (responder) to the client
         // (initiator), so the listener side does not learn the peer's
@@ -337,7 +324,7 @@ pub async fn build_target(
     #[cfg(feature = "iroh-transport")] iroh_relay_url: Option<&str>,
     #[cfg(feature = "iroh-transport")] prefer: PreferTransport,
 ) -> Result<Sv2Target, Error> {
-    let tcp_addr = crate::network_helpers::resolve_host(address, port)
+    let tcp_addrs = crate::network_helpers::resolve_host(address, port)
         .await
         .map_err(Error::from)?;
 
@@ -345,7 +332,7 @@ pub async fn build_target(
     {
         let target = match prefer {
             PreferTransport::Tcp => Sv2Target::Tcp {
-                addr: tcp_addr,
+                addrs: tcp_addrs,
                 authority_pubkey,
             },
             PreferTransport::Iroh => {
@@ -383,7 +370,7 @@ pub async fn build_target(
     #[cfg(not(feature = "iroh-transport"))]
     {
         Ok(Sv2Target::Tcp {
-            addr: tcp_addr,
+            addrs: tcp_addrs,
             authority_pubkey,
         })
     }
@@ -441,11 +428,8 @@ impl CompositeSv2Connector {
 }
 
 #[async_trait]
-impl<M> Sv2Connector<M> for CompositeSv2Connector
-where
-    M: Serialize + Deserialize<'static> + GetSize + Send + 'static,
-{
-    async fn connect(&self, target: &Sv2Target) -> Result<ConnPair<M>, Error> {
+impl Sv2Connector for CompositeSv2Connector {
+    async fn connect(&self, target: &Sv2Target) -> Result<ConnPair, Error> {
         match target {
             Sv2Target::Tcp { .. } => self.tcp.connect(target).await,
 
@@ -470,14 +454,10 @@ where
 mod tests {
     use super::*;
     use crate::key_utils::{Secp256k1PublicKey, Secp256k1SecretKey};
-    use std::net::{IpAddr, Ipv4Addr};
-    use stratum_core::{
-        binary_sv2::{Str0255, B0255},
-        codec_sv2::StandardEitherFrame,
-        common_messages_sv2::{Protocol, SetupConnection},
-        framing_sv2::framing::Sv2Frame,
-        parsers_sv2::{AnyMessage, CommonMessages, IsSv2Message},
+    use crate::network_helpers::noise_generic_stream::test_fixtures::{
+        payload_of, setup_connection_frame,
     };
+    use std::net::{IpAddr, Ipv4Addr};
 
     /// Authority keypair used by the existing integration-tests fixtures
     /// (matches `integration-tests/lib/utils.rs`).
@@ -488,46 +468,6 @@ mod tests {
         let pubkey = TEST_PUB_KEY.parse::<Secp256k1PublicKey>().unwrap();
         let privkey = TEST_PRV_KEY.parse::<Secp256k1SecretKey>().unwrap();
         (pubkey, privkey)
-    }
-
-    fn build_setup_connection_frame() -> (StandardEitherFrame<AnyMessage<'static>>, Vec<u8>) {
-        let endpoint_host: B0255 = "0.0.0.0".to_string().into_bytes().try_into().unwrap();
-        let vendor: Str0255 = "test".to_string().try_into().unwrap();
-        let hardware_version: Str0255 = "test".to_string().try_into().unwrap();
-        let firmware: Str0255 = "test".to_string().try_into().unwrap();
-        let device_id: Str0255 = "test".to_string().try_into().unwrap();
-
-        let setup = SetupConnection {
-            protocol: Protocol::MiningProtocol,
-            min_version: 2,
-            max_version: 2,
-            flags: 0,
-            endpoint_host,
-            endpoint_port: 0,
-            vendor,
-            hardware_version,
-            firmware,
-            device_id,
-        };
-        let expected_payload =
-            stratum_core::binary_sv2::to_bytes(setup.clone()).expect("encode SetupConnection");
-
-        let any: AnyMessage<'static> = AnyMessage::Common(CommonMessages::SetupConnection(setup));
-        let message_type = any.message_type();
-        let sv2_frame: Sv2Frame<AnyMessage<'static>, _> =
-            Sv2Frame::from_message(any, message_type, 0, false)
-                .expect("Failed to create SetupConnection frame");
-        let either: StandardEitherFrame<AnyMessage<'static>> = StandardEitherFrame::Sv2(sv2_frame);
-        (either, expected_payload)
-    }
-
-    fn extract_payload(frame: &mut StandardEitherFrame<AnyMessage<'static>>) -> Vec<u8> {
-        match frame {
-            StandardEitherFrame::Sv2(f) => f.payload().to_vec(),
-            StandardEitherFrame::HandShake(_) => {
-                panic!("post-handshake frame should always be Sv2, got HandShake")
-            }
-        }
     }
 
     /// End-to-end test: a [`TcpSv2Listener`] accepts a connection from a
@@ -551,10 +491,9 @@ mod tests {
         let bound = listener.local_addr().expect("local_addr");
 
         let server_task = tokio::spawn(async move {
-            let (peer, (rx, tx)) =
-                <TcpSv2Listener as Sv2Listener<AnyMessage<'static>>>::accept(&listener)
-                    .await
-                    .expect("accept");
+            let (peer, (rx, tx)) = <TcpSv2Listener as Sv2Listener>::accept(&listener)
+                .await
+                .expect("accept");
             // TCP listener does not learn the peer's authority pubkey.
             assert!(
                 peer.authority_pubkey.is_none(),
@@ -562,25 +501,24 @@ mod tests {
             );
             // Echo: read one frame, send it back.
             let frame = rx.recv().await.expect("recv frame from client");
-            tx.send(frame).await.expect("echo frame back");
+            tx.send(frame.into()).await.expect("echo frame back");
             // Hold the connection alive briefly so the client can read.
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
 
         let connector = TcpSv2Connector::new();
         let target = Sv2Target::Tcp {
-            addr: bound,
+            addrs: vec![bound],
             authority_pubkey: Some(auth_pub),
         };
-        let (rx, tx) =
-            <TcpSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
-                .await
-                .expect("connect");
+        let (rx, tx) = <TcpSv2Connector as Sv2Connector>::connect(&connector, &target)
+            .await
+            .expect("connect");
 
-        let (frame, expected_payload) = build_setup_connection_frame();
+        let (frame, expected_payload) = setup_connection_frame();
         tx.send(frame).await.expect("send frame");
         let mut echoed = rx.recv().await.expect("recv echoed frame");
-        let echoed_payload = extract_payload(&mut echoed);
+        let echoed_payload = payload_of(&mut echoed);
         assert_eq!(
             echoed_payload, expected_payload,
             "round-tripped SV2 frame payload must match"
@@ -607,9 +545,7 @@ mod tests {
             authority_pubkey: None,
         };
 
-        let res =
-            <TcpSv2Connector as Sv2Connector<AnyMessage<'static>>>::connect(&connector, &target)
-                .await;
+        let res = <TcpSv2Connector as Sv2Connector>::connect(&connector, &target).await;
 
         match res {
             Err(Error::WrongTargetForTransport(_)) => {}

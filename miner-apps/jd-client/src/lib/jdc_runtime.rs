@@ -12,8 +12,10 @@ use stratum_apps::{
     fallback_coordinator::FallbackCoordinator,
     stratum_core::{
         bitcoin::{Amount, TxOut, consensus::Encodable},
-        mining_sv2::OpenExtendedMiningChannel,
-        parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
+        mining_sv2::OpenExtendedMiningChannelOwned,
+        parsers_sv2::{
+            AnyMessageOwned, JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv,
+        },
     },
     task_manager::TaskManager,
     tp_type::{TemplateProviderType, resolve_ipc_socket_path},
@@ -368,27 +370,29 @@ impl JdcRuntime<Init> {
 
         // When ehash-mint is configured, the coinbase script comes from the mint via
         // MintConnectionSetup, so the mint task must start before coinbase outputs are built.
-        let (ehash_report_sender, mint_coinbase_script) = if let Some((ehash_client, ehash_receiver)) =
-            ehash_mint::EhashMintClient::new(jd_client.config.ehash_mint())
-        {
-            info!("ehash-mint integration enabled");
-            let sender = ehash_client.report_sender();
+        let (ehash_report_sender, mint_coinbase_script) =
+            if let Some((ehash_client, ehash_receiver)) =
+                ehash_mint::EhashMintClient::new(jd_client.config.ehash_mint())
+            {
+                info!("ehash-mint integration enabled");
+                let sender = ehash_client.report_sender();
 
-            let cancellation_token_ehash = jd_client.cancellation_token.clone();
-            let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
-            task_manager.spawn(async move {
-                cancellation_token_ehash.cancelled().await;
-                let _ = shutdown_tx.send(());
-            });
+                let cancellation_token_ehash = jd_client.cancellation_token.clone();
+                let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+                task_manager.spawn(async move {
+                    cancellation_token_ehash.cancelled().await;
+                    let _ = shutdown_tx.send(());
+                });
 
-            let script_rx = ehash_mint::start_mint_task(
-                jd_client.config.ehash_mint().clone(),
-                ehash_receiver,
-                shutdown_rx,
-            );
+                let script_rx = ehash_mint::start_mint_task(
+                    jd_client.config.ehash_mint().clone(),
+                    ehash_receiver,
+                    shutdown_rx,
+                );
 
-            let coinbase_script =
-                match tokio::time::timeout(Duration::from_secs(60), script_rx).await {
+                let coinbase_script = match tokio::time::timeout(Duration::from_secs(60), script_rx)
+                    .await
+                {
                     Ok(Ok(script)) => script,
                     Ok(Err(e)) => {
                         error!(error = ?e, "ehash-mint task exited before sending coinbase script");
@@ -400,10 +404,10 @@ impl JdcRuntime<Init> {
                     }
                 };
 
-            (sender, Some(coinbase_script))
-        } else {
-            (ehash_mint::ShareReportSender::Inactive, None)
-        };
+                (sender, Some(coinbase_script))
+            } else {
+                (ehash_mint::ShareReportSender::Inactive, None)
+            };
 
         // Build coinbase outputs: use mint-provided script when available, else config.
         let miner_coinbase_outputs = if let Some(script) = mint_coinbase_script {
@@ -805,7 +809,7 @@ impl JdcRuntime<ChannelManagerReady> {
             Err(e) => {
                 error!("Failed to connect to pool in PoolMining mode: {:?}", e);
                 self.mode.set_solo_mining();
-                return Err((e.kind, self));
+                return Err((e, self));
             }
         };
 
@@ -824,7 +828,7 @@ impl JdcRuntime<ChannelManagerReady> {
         } else {
             upstream_entry.user_identity.clone()
         };
-        let open_channel = OpenExtendedMiningChannel {
+        let open_channel = OpenExtendedMiningChannelOwned {
             user_identity: match channel_user_identity.clone().try_into() {
                 Ok(identity) => identity,
                 Err(e) => {
@@ -838,7 +842,9 @@ impl JdcRuntime<ChannelManagerReady> {
             max_target: [0xff_u8; 32].into(),
             min_extranonce_size: 6,
         };
-        match OutboundFrame::from_message(MiningOwned::OpenExtendedMiningChannel(open_channel)) {
+        match OutboundFrame::from_message(AnyMessageOwned::Mining(
+            MiningOwned::OpenExtendedMiningChannel(open_channel),
+        )) {
             Ok(frame) => {
                 _ = self
                     .state

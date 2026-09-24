@@ -142,15 +142,13 @@ impl JobDeclarator {
     ) -> JDCResult<Self, error::JobDeclarator> {
         let jds_host = upstream_entry.jds_host.as_deref().unwrap_or("127.0.0.1");
         let jds_port = upstream_entry.jds_port.unwrap_or(34264);
-        let candidate_addrs = resolve_host(jds_host, jds_port)
-            .await
-            .map_err(|e| {
-                error!(
-                    "Failed to resolve JDS address {}:{}: {e}",
-                    jds_host, jds_port
-                );
-                JDCError::fallback(JDCErrorKind::NetworkHelpersError(e.into()))
-            })?;
+        let candidate_addrs = resolve_host(jds_host, jds_port).await.map_err(|e| {
+            error!(
+                "Failed to resolve JDS address {}:{}: {e}",
+                jds_host, jds_port
+            );
+            JDCError::fallback(JDCErrorKind::NetworkHelpersError(e.into()))
+        })?;
 
         info!("Connecting to JD Server at {candidate_addrs:?}");
         // Each resolved address gets an attempt, so a JD Server that publishes both an IPv6 and
@@ -419,7 +417,7 @@ fn build_jds_target(
     let _ = &upstream_entry.iroh_relay_url;
     let _ = upstream_entry.prefer_transport;
     stratum_apps::network_helpers::transport::Sv2Target::Tcp {
-        addr,
+        addrs: vec![addr],
         authority_pubkey: Some(upstream_entry.authority_pubkey),
     }
 }
@@ -430,7 +428,7 @@ fn build_jds_target(
     upstream_entry: &UpstreamEntry,
 ) -> stratum_apps::network_helpers::transport::Sv2Target {
     stratum_apps::network_helpers::transport::Sv2Target::Tcp {
-        addr,
+        addrs: vec![addr],
         authority_pubkey: Some(upstream_entry.authority_pubkey),
     }
 }

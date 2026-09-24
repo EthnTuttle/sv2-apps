@@ -22,12 +22,12 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use iroh::{
+    Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey,
     address_lookup::{
         dns::DnsAddressLookup,
         pkarr::{PkarrPublisher, PkarrResolver},
     },
-    endpoint::{presets, QuicTransportConfig},
-    Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey,
+    endpoint::{QuicTransportConfig, presets},
 };
 use iroh_mainline_address_lookup::DhtAddressLookup;
 use iroh_mdns_address_lookup::MdnsAddressLookup;

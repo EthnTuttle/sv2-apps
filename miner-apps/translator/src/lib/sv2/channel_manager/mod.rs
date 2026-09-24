@@ -1378,7 +1378,10 @@ impl ChannelManager {
         let frame = match InboundFrame::from_bytes(frame_bytes.into()) {
             Ok(frame) => OutboundFrame::Raw(frame),
             Err(hint) => {
-                error!("Failed to construct RegisterChannelPubkey frame: {:?}", hint);
+                error!(
+                    "Failed to construct RegisterChannelPubkey frame: {:?}",
+                    hint
+                );
                 return;
             }
         };

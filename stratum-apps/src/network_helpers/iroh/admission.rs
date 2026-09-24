@@ -238,8 +238,8 @@ impl std::fmt::Debug for AdmissionHandle {
 mod tests {
     use super::*;
     use iroh::SecretKey;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Generate a random EndpointId by deriving from a freshly-generated Ed25519
     /// secret key. Mirrors the pattern used in

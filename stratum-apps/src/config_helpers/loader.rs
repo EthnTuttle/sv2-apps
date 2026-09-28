@@ -98,10 +98,10 @@ pub fn load_config<T: DeserializeOwned>(
         let Some(variant) = env_enum_variant(&prefix_marker, key)? else {
             continue;
         };
-        if let Some(value) = root.get_mut(*key) {
-            if let ValueKind::Table(table) = &mut value.kind {
-                table.retain(|name, _| name.eq_ignore_ascii_case(&variant));
-            }
+        if let Some(value) = root.get_mut(*key)
+            && let ValueKind::Table(table) = &mut value.kind
+        {
+            table.retain(|name, _| name.eq_ignore_ascii_case(&variant));
         }
     }
     Value::new(None, ValueKind::Table(root)).try_deserialize()
